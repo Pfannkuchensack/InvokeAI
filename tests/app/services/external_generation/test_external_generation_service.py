@@ -560,7 +560,9 @@ def test_following_the_advice_for_a_deleted_provider_file_unlocks_the_model(tmp_
     assert "Add an entry" not in message
     assert "provider 'openai' is not in the catalog" in message
     assert "Restore that provider's file" in message
-    restore_official_file(BUNDLED_CATALOG_DIR, app_config.external_models_path, "openai.json", logger)
+    restore_official_file(
+        BUNDLED_CATALOG_DIR, app_config.external_models_path, "openai.json", logger, expected_sha256=None
+    )
     service.reload(load_external_catalog(app_config, logger), {"openai": provider})
 
     assert service.generate(_build_request(model=model)).images == result.images

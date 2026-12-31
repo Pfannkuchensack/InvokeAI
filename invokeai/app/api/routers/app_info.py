@@ -1,11 +1,13 @@
 import re
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import datetime
 from enum import Enum
 from importlib.metadata import distributions
-from threading import Lock
 from typing import Any, Literal, Union
 
 import torch
-from fastapi import Body, HTTPException, Path
+from fastapi import Body, HTTPException, Path, Query
 from fastapi.routing import APIRouter
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -32,10 +34,24 @@ from invokeai.app.services.external_generation.external_catalog import (
     ExternalCatalog,
 )
 from invokeai.app.services.external_generation.external_catalog_folder import (
-    CatalogFileKind,
+    ManifestUnreadable,
     catalog_file_states,
+    forget_online_file,
     load_external_catalog,
-    restore_official_file,
+)
+from invokeai.app.services.external_generation.external_catalog_index import OnlineCatalogCache, read_online_cache
+from invokeai.app.services.external_generation.external_catalog_online import (
+    CATALOG_OPERATION_LOCK,
+    CatalogFileRowKind,
+    CatalogFileStatus,
+    NoOnlineIndex,
+    OlderRevisionOnly,
+    UpdateResult,
+    UpdateSource,
+    apply_catalog_updates,
+    check_online_catalog,
+    file_rows,
+    restore_catalog_file,
 )
 from invokeai.app.services.external_generation.external_catalog_schema import CatalogProvider, validate_base_url
 from invokeai.app.services.external_generation.external_generation_common import ExternalProviderStatus
@@ -171,13 +187,53 @@ class ExternalCatalogErrorModel(BaseModel):
 
 
 class ExternalCatalogFileModel(BaseModel):
-    name: str = Field(description="File name inside the external models folder")
-    kind: CatalogFileKind = Field(
-        description="`official`: shipped with Invoke and unchanged. `official_modified`: shipped, but the admin edited "
-        "it, so it is not updated. `official_removed`: shipped, but the admin deleted it. `user`: the admin's own file."
+    name: str = Field(description="File name inside the external models folder, or in the online catalog")
+    kind: CatalogFileRowKind = Field(
+        description="`official`: shipped with Invoke (or added from the online catalog) and unchanged. "
+        "`official_modified`: official, but the admin edited it. `official_removed`: official, but the admin deleted "
+        "it. `user`: the admin's own file. `online`: a file of the online catalog that is not in the folder."
     )
-    update_available: bool = Field(
-        description="An `official_modified` file whose shipped version differs from the one the admin started from"
+    status: CatalogFileStatus = Field(
+        description="Where the file stands against the shipped files and the last online check. `current`: nothing "
+        "newer. `update_available`: an untouched official file with a newer revision. `modified`: edited, nothing "
+        "newer. `modified_update_available`: edited, a newer revision exists; applying it needs an explicit "
+        "overwrite. `needs_newer_invoke`: the online file needs a newer Invoke (see `required_version`). `new`: an "
+        "online file that is not in the folder; it can be added. `removed`: an official file that is not in the folder (the admin deleted it, or Invoke could not write it); it can "
+        "be restored. `removed_online`: an official file the online catalog no longer lists; it can be removed. "
+        "`broken`: the file has load errors (see `errors`). `own`: the admin's own file, never updated."
+    )
+    update_available: bool = Field(description="A newer revision exists, bundled or online, that this Invoke can apply")
+    update_source: UpdateSource | None = Field(
+        default=None,
+        description="Where the available update comes from, when `update_available`: `bundled` is the file a newer "
+        "Invoke ships (applying it needs no online check), `online` is the online catalog. When both have a newer "
+        "revision, the higher one; the shipped file when they are equal. `online` also marks a `new` file. None "
+        "otherwise.",
+    )
+    update_revision: int | None = Field(
+        default=None,
+        description="The revision that applying `update_source` would install, None when there is no such action. "
+        "It can be lower than `local_revision`: a file that came from another online catalog (a fork) is offered the "
+        "newest revision of the configured catalog or of the shipped file, whatever it is.",
+    )
+    restore_revision: int | None = Field(
+        default=None,
+        description="The revision a restore of this file installs: the newest source this Invoke can use (the shipped "
+        "file or the online catalog's), whatever its revision. None when there is none.",
+    )
+    installed_revision: int | None = Field(
+        default=None,
+        description="The revision the file is recorded at in the configured catalog (for a removed file, the one it "
+        "was at). A restore that installs a lower `restore_revision` is refused unless it passes `allow_older`.",
+    )
+    local_revision: int | None = Field(
+        default=None, description="The `revision` of the file in the folder, if it has one"
+    )
+    online_revision: int | None = Field(
+        default=None, description="The `revision` the last online check found; None when it found none or never ran"
+    )
+    required_version: str | None = Field(
+        default=None, description="With `needs_newer_invoke`: the Invoke version the online file asks for, if known"
     )
     errors: list[ExternalCatalogErrorModel] = Field(description="Problems found when loading the file")
 
@@ -204,9 +260,51 @@ class ExternalCatalogStatusModel(BaseModel):
         "folder, or the official files could not be written to it. Shipped files missing from the folder are then "
         "loaded from the shipped copy, read-only, and Restore may fail.",
     )
+    online_checked_at: datetime | None = Field(
+        default=None, description="When the online catalog was last read successfully; None if it never was"
+    )
+    online_error: str | None = Field(
+        default=None, description="Why the latest online check failed; None when it succeeded or none ran"
+    )
+    online_attempted_at: datetime | None = Field(
+        default=None,
+        description="When the latest online check ran, successful or not. After a failed check it is later than "
+        "`online_checked_at`.",
+    )
 
 
-_EXTERNAL_CATALOG_LOCK = Lock()
+class ExternalCatalogUpdateRequest(BaseModel):
+    files: list[str] | None = Field(
+        default=None,
+        description="The files to apply from the last online check. None applies every untouched official file that "
+        "has an update. Naming a file also adds a new one and restores a removed one.",
+    )
+    overwrite_modified: list[str] = Field(
+        default=[],
+        description="Edited official files the admin agrees to overwrite with the update. An edited file that is not "
+        "named here is skipped.",
+    )
+
+
+class ExternalCatalogUpdateResultModel(BaseModel):
+    name: str = Field(description="The file")
+    outcome: Literal["updated", "added", "skipped", "failed"] = Field(
+        description="`updated`: replaced by a newer revision. `added`: written as a new or restored file. `skipped`: "
+        "left alone (see `message`). `failed`: downloading, verifying, validating or writing failed; the folder is "
+        "unchanged for this file."
+    )
+    message: str = Field(description="What happened, or why not")
+    revision: int | None = Field(default=None, description="The revision written, with `updated` and `added`")
+    replaced_revision: int | None = Field(
+        default=None,
+        description="Set only when a restore installed an older revision than the installed one: the revision it "
+        "replaced (`revision` is the one written)",
+    )
+
+
+class ExternalCatalogUpdateModel(BaseModel):
+    results: list[ExternalCatalogUpdateResultModel] = Field(description="One entry per file the request applied")
+    status: ExternalCatalogStatusModel = Field(description="The catalog status after the update")
 
 
 def _remove_nullable_default_from_schema(schema: dict[str, Any]) -> None:
@@ -488,44 +586,231 @@ def get_external_models_catalog_status(current_admin: AdminUserOrDefault) -> Ext
     return _build_external_catalog_status()
 
 
+@contextmanager
+def _catalog_operation() -> Iterator[None]:
+    """Exclusive use of the folder and the catalog for one operation; a second one is refused rather than queued."""
+    if not CATALOG_OPERATION_LOCK.acquire(blocking=False):
+        raise HTTPException(
+            status_code=409,
+            detail="Another external models catalog operation is running; try again when it has finished",
+        )
+    try:
+        yield
+    finally:
+        CATALOG_OPERATION_LOCK.release()
+
+
+def _reload_external_catalog() -> None:
+    """Read the folder again and swap the catalog and its providers in place, then queue the starter models of the
+    configured providers that are not installed (new providers, new models), as startup does."""
+    invoker = ApiDependencies.invoker
+    config = get_config()
+    service = invoker.services.external_generation
+    catalog = load_external_catalog(config, invoker.services.logger, BUNDLED_CATALOG_DIR)
+    service.reload(catalog, catalog.build_providers(config, invoker.services.logger))
+    for provider_id, status in service.get_provider_statuses().items():
+        if status.configured:
+            _sync_external_starter_models_for_provider(provider_id)
+
+
+def _require_usable_folder() -> None:
+    service = ApiDependencies.invoker.services.external_generation
+    if service.catalog.folder_error is not None and not get_config().external_models_path.is_dir():
+        raise HTTPException(status_code=409, detail=service.catalog.folder_error)
+
+
+def _result_model(result: UpdateResult) -> ExternalCatalogUpdateResultModel:
+    return ExternalCatalogUpdateResultModel(
+        name=result.name,
+        outcome=result.outcome,
+        message=result.message,
+        revision=result.revision,
+        replaced_revision=result.replaced_revision,
+    )
+
+
 @app_router.post(
     "/external_models/catalog/files/{file_name}/restore",
     operation_id="restore_external_models_catalog_file",
     status_code=200,
-    response_model=ExternalCatalogStatusModel,
+    response_model=ExternalCatalogUpdateModel,
     responses={
         404: {"description": "Invoke ships no external models file with this name"},
-        409: {"description": "The file could not be written (it may be open in another program)"},
+        409: {
+            "description": "The file could not be written (it may be open in another program), the folder is "
+            "unusable, or another catalog operation is running. When only the file this Invoke ships is usable and it "
+            "is older than the installed revision, `detail` is an object with `code` `older_revision_only`, `message`, "
+            "`installed_revision` and `available_revision`; repeat the request with `allow_older` to install it."
+        },
     },
 )
 def restore_external_models_catalog_file(
     current_admin: AdminUserOrDefault,
     file_name: str = Path(description="Name of an official file, e.g. `gemini.json`"),
-) -> ExternalCatalogStatusModel:
-    """Write the shipped version of an official file into the folder: brings back one the admin deleted, and
-    overwrites one the admin edited. The catalog and its providers are reloaded at once."""
+    allow_older: bool = Query(
+        default=False,
+        description="Install the newest usable source even when it is older than the installed revision (the shipped "
+        "file when the online one needs a newer Invoke). The admin has confirmed this; without it such a restore is "
+        "refused.",
+    ),
+) -> ExternalCatalogUpdateModel:
+    """Bring back an official file the admin deleted, or overwrite one the admin edited or that cannot be loaded, from
+    the newest source at hand (the shipped file, or the online catalog's last checked one), the way an overwriting
+    update does: never with an older revision than the file was at, unless `allow_older` is set, and then only with
+    the file this Invoke ships. The catalog and its providers are reloaded at once. The result is the update route's,
+    for this one file."""
     invoker = ApiDependencies.invoker
     config = get_config()
-    with _EXTERNAL_CATALOG_LOCK:
-        service = invoker.services.external_generation
-        if service.catalog.folder_error is not None and not config.external_models_path.is_dir():
-            raise HTTPException(status_code=409, detail=service.catalog.folder_error)
+    with _catalog_operation():
+        _require_usable_folder()
         try:
-            restore_official_file(BUNDLED_CATALOG_DIR, config.external_models_path, file_name, invoker.services.logger)
+            result = restore_catalog_file(
+                config.external_models_path,
+                BUNDLED_CATALOG_DIR,
+                config.external_models_catalog_url,
+                invoker.services.logger,
+                invoker.services.external_generation.catalog,
+                file_name,
+                has_credentials=_has_stored_credentials(config),
+                allow_older=allow_older,
+            )
         except KeyError:
             raise HTTPException(status_code=404, detail=f"Invoke ships no external models file '{file_name}'")
-        except OSError as error:
-            # Nothing is reloaded: that would also apply hand edits made since startup.
+        except OlderRevisionOnly as error:
             raise HTTPException(
                 status_code=409,
-                detail=f"Could not restore '{file_name}': {error.strerror or error}. "
-                "Close any program that has the file open and try again.",
+                detail={
+                    "code": "older_revision_only",
+                    "message": f"Could not restore '{file_name}': {error.reason}",
+                    "installed_revision": error.installed_revision,
+                    "available_revision": error.available_revision,
+                },
             ) from error
-        catalog = load_external_catalog(config, invoker.services.logger, BUNDLED_CATALOG_DIR)
-        service.reload(catalog, catalog.build_providers(config, invoker.services.logger))
-    for provider_id, status in service.get_provider_statuses().items():
-        if status.configured:
-            _sync_external_starter_models_for_provider(provider_id)
+        except NoOnlineIndex:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Could not restore '{file_name}': the shipped version is older than the one that was "
+                "installed. Check the online catalog for updates first",
+            )
+        except ManifestUnreadable as error:
+            raise HTTPException(
+                status_code=409, detail=f"Could not restore '{file_name}': {error.strerror or error}"
+            ) from error
+        if result.outcome not in ("updated", "added"):
+            # Nothing is reloaded: that would also apply hand edits made since startup.
+            raise HTTPException(status_code=409, detail=f"Could not restore '{file_name}': {result.message}")
+        _reload_external_catalog()
+    return ExternalCatalogUpdateModel(results=[_result_model(result)], status=_build_external_catalog_status())
+
+
+@app_router.post(
+    "/external_models/catalog/check",
+    operation_id="check_external_models_catalog",
+    status_code=200,
+    response_model=ExternalCatalogStatusModel,
+)
+def check_external_models_catalog(current_admin: AdminUserOrDefault) -> ExternalCatalogStatusModel:
+    """Read the online catalog's index and compare it with the files in the folder. Nothing in the folder is changed.
+    A catalog that cannot be reached or read is not an HTTP error: the status carries `online_error` and keeps the last
+    index. A check does not wait for, or block, an update."""
+    config = get_config()
+    cache = check_online_catalog(
+        config.external_models_path, config.external_models_catalog_url, ApiDependencies.invoker.services.logger
+    )
+    # The result as the check returned it: the folder may not take the stored copy (read-only), and the answer must
+    # not depend on reading it back.
+    return _build_external_catalog_status(cache)
+
+
+@app_router.post(
+    "/external_models/catalog/update",
+    operation_id="update_external_models_catalog",
+    status_code=200,
+    response_model=ExternalCatalogUpdateModel,
+    responses={
+        409: {
+            "description": "A requested file needs the online index and no check has found one yet, the folder is "
+            "unusable, or another catalog operation is running"
+        }
+    },
+)
+def update_external_models_catalog(
+    current_admin: AdminUserOrDefault,
+    request: ExternalCatalogUpdateRequest = Body(description="What to apply from the last online check"),
+) -> ExternalCatalogUpdateModel:
+    """Apply updates to the folder and reload the catalog at once. Each file comes from the newest source: the file a
+    newer Invoke ships (no online check needed), or the online catalog's (downloaded, verified and validated first).
+    Files are applied one by one: an invalid one is reported and does not stop the others. A file named in
+    `overwrite_modified` is re-applied even at the revision it already has."""
+    invoker = ApiDependencies.invoker
+    config = get_config()
+    with _catalog_operation():
+        _require_usable_folder()
+        # Anything unexpected may have left files written: reload whatever happens, unless nothing was started.
+        reload_needed = True
+        try:
+            results = apply_catalog_updates(
+                config.external_models_path,
+                BUNDLED_CATALOG_DIR,
+                config.external_models_catalog_url,
+                invoker.services.logger,
+                invoker.services.external_generation.catalog,
+                request.files,
+                request.overwrite_modified,
+                has_credentials=_has_stored_credentials(config),
+            )
+            reload_needed = any(result.outcome in ("updated", "added") for result in results)
+        except NoOnlineIndex:
+            reload_needed = False
+            raise HTTPException(status_code=409, detail="Check the online catalog for updates first")
+        except ManifestUnreadable as error:
+            reload_needed = False
+            raise HTTPException(status_code=409, detail=f"Nothing was changed: {error.strerror or error}") from error
+        finally:
+            if reload_needed:
+                _reload_external_catalog()
+    return ExternalCatalogUpdateModel(
+        results=[_result_model(result) for result in results],
+        status=_build_external_catalog_status(),
+    )
+
+
+@app_router.post(
+    "/external_models/catalog/files/{file_name}/remove",
+    operation_id="remove_external_models_catalog_file",
+    status_code=200,
+    response_model=ExternalCatalogStatusModel,
+    responses={
+        404: {"description": "The file is not an official file that came from the online catalog"},
+        409: {
+            "description": "The online catalog still lists the file or was never checked, the file could not be "
+            "deleted, or another catalog operation is running"
+        },
+    },
+)
+def remove_external_models_catalog_file(
+    current_admin: AdminUserOrDefault,
+    file_name: str = Path(description="Name of a file the online catalog added and no longer lists"),
+) -> ExternalCatalogStatusModel:
+    """Delete an official file that the online catalog added and has since dropped. An untouched file is deleted; an
+    edited one stays as the admin's own file. Files Invoke ships are never removed here."""
+    invoker = ApiDependencies.invoker
+    config = get_config()
+    with _catalog_operation():
+        cache = read_online_cache(config.external_models_path, config.external_models_catalog_url)
+        if cache is None or cache.index is None:
+            raise HTTPException(status_code=409, detail="Check the online catalog for updates first")
+        if cache.index.get(file_name) is not None:
+            raise HTTPException(status_code=409, detail=f"The online catalog still lists '{file_name}'")
+        try:
+            forget_online_file(BUNDLED_CATALOG_DIR, config.external_models_path, file_name, invoker.services.logger)
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"'{file_name}' is not a file from the online catalog")
+        except OSError as error:
+            raise HTTPException(
+                status_code=409, detail=f"Could not remove '{file_name}': {error.strerror or error}"
+            ) from error
+        _reload_external_catalog()
     return _build_external_catalog_status()
 
 
@@ -563,24 +848,51 @@ def _build_external_provider_config(
     )
 
 
-def _build_external_catalog_status() -> ExternalCatalogStatusModel:
+def _has_stored_credentials(config: InvokeAIAppConfig) -> Callable[[str], bool]:
+    """Whether a provider has a stored key or base URL."""
+    return lambda provider_id: bool((stored := get_credentials(config, provider_id)).api_key or stored.base_url)
+
+
+def _build_external_catalog_status(cache: OnlineCatalogCache | None = None) -> ExternalCatalogStatusModel:
+    """The status of the folder and of the last online check: `cache`, or the one stored in the folder."""
     config = get_config()
     invoker = ApiDependencies.invoker
     catalog = invoker.services.external_generation.catalog
     errors_by_file: dict[str, list[CatalogLoadError]] = {}
     for error in catalog.errors:
         errors_by_file.setdefault(error.file, []).append(error)
+    if cache is None:
+        cache = read_online_cache(config.external_models_path, config.external_models_catalog_url)
+    states = catalog_file_states(BUNDLED_CATALOG_DIR, config.external_models_path, invoker.services.logger)
+    index_problems = cache.index.broken if cache and cache.index else {}
     files = [
         ExternalCatalogFileModel(
-            name=state.name,
-            kind=state.kind,
-            update_available=state.update_available,
+            name=row.name,
+            kind=row.kind,
+            status=row.status,
+            update_available=row.update_available,
+            update_source=row.update_source,
+            update_revision=row.update_revision,
+            restore_revision=row.restore_revision,
+            installed_revision=row.installed_revision,
+            local_revision=row.local_revision,
+            online_revision=row.online_revision,
+            required_version=row.required_version,
             errors=[
-                ExternalCatalogErrorModel(location=error.location, message=error.message)
-                for error in errors_by_file.get(state.name, [])
+                *(
+                    ExternalCatalogErrorModel(location=error.location, message=error.message)
+                    for error in errors_by_file.get(row.name, [])
+                ),
+                *(
+                    [ExternalCatalogErrorModel(location="index.json", message=index_problems[row.name])]
+                    if row.name in index_problems
+                    else []
+                ),
             ],
         )
-        for state in catalog_file_states(BUNDLED_CATALOG_DIR, config.external_models_path, invoker.services.logger)
+        for row in file_rows(
+            states, cache.index if cache else None, errors_by_file, catalog_url=config.external_models_catalog_url
+        )
     ]
     models = [
         *(
@@ -609,7 +921,14 @@ def _build_external_catalog_status() -> ExternalCatalogStatusModel:
         ),
     ]
     models.sort(key=lambda m: (m.provider_id, m.provider_model_id, m.file))
-    return ExternalCatalogStatusModel(files=files, models=models, folder_error=catalog.folder_error)
+    return ExternalCatalogStatusModel(
+        files=files,
+        models=models,
+        folder_error=catalog.folder_error,
+        online_checked_at=cache.checked_at if cache else None,
+        online_error=cache.error if cache else None,
+        online_attempted_at=cache.attempted_at if cache else None,
+    )
 
 
 def _sync_external_starter_models_for_provider(provider_id: str) -> None:
