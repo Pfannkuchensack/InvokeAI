@@ -242,6 +242,9 @@ def test_external_provider_config_update_and_reset(
     assert provider_config["api_key_configured"] is False
     assert provider_config["base_url"] is None
 
+    # The test service has no providers, so it reports none as configured; a saved key makes this one so.
+    statuses = {provider_id: ExternalProviderStatus(provider_id=provider_id, configured=True, message=None)}
+    monkeypatch.setattr(mock_invoker.services.external_generation, "get_provider_statuses", lambda: statuses)
     response = client.post(
         f"/api/v1/app/external_providers/config/{provider_id}",
         json={"api_key": "provider-key", "base_url": "https://api.provider.test"},

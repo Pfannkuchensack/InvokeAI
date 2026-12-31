@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -83,9 +84,9 @@ def _post_url(provider: Any, monkeypatch: pytest.MonkeyPatch) -> str:
         reference_images=[],
         metadata=None,
     )
-    with pytest.raises(ExternalProviderRequestError):
+    with pytest.raises(ExternalProviderRequestError) as error:
         provider.generate(request)
-    return posted[0]
+    return posted[0] if posted else str(error.value)
 
 
 def test_providers_use_the_catalog_base_url_unless_the_app_config_overrides_it(
@@ -110,7 +111,7 @@ def test_providers_use_the_catalog_base_url_unless_the_app_config_overrides_it(
 
 
 def test_a_newer_schema_version_skips_only_that_file(tmp_path: Path) -> None:
-    _write(tmp_path, "atlascloud", schema_version=2, models=[{"anything": "the future format may hold"}])
+    _write(tmp_path, "atlascloud", schema_version=3, models=[{"anything": "the future format may hold"}])
     _write(
         tmp_path, "openai", provider={"id": "openai", "name": "O", "protocol": "openai_images", "base_url": "https://o"}
     )
@@ -602,6 +603,78 @@ def test_a_provider_base_url_that_is_not_allowed_is_an_error(tmp_path: Path, bas
     assert [e.location for e in catalog.errors] == ["provider.base_url"]
 
 
+def _without_base_url(provider_id: str = "atlascloud", **provider: Any) -> dict[str, Any]:
+    return {k: v for k, v in {**_provider(provider_id), **provider}.items() if k != "base_url"}
+
+
+def test_a_provider_without_a_base_url_loads_from_a_schema_2_file(tmp_path: Path) -> None:
+    _write(tmp_path, schema_version=2, provider=_without_base_url())
+
+    catalog = _load(tmp_path)
+
+    assert catalog.errors == []
+    assert catalog.providers["atlascloud"].base_url is None
+
+
+def test_a_provider_without_a_base_url_is_refused_in_a_schema_1_file(tmp_path: Path) -> None:
+    _write(tmp_path, schema_version=1, provider=_without_base_url())
+
+    catalog = _load(tmp_path)
+
+    assert catalog.providers == {}
+    assert [(e.file, e.location) for e in catalog.errors] == [("atlascloud.json", "provider.base_url")]
+
+
+def test_a_schema_2_file_still_refuses_an_invalid_base_url(tmp_path: Path) -> None:
+    _write(tmp_path, schema_version=2, provider={**_provider("atlascloud"), "base_url": "http://api.example.test"})
+
+    catalog = _load(tmp_path)
+
+    assert catalog.providers == {}
+    assert [e.location for e in catalog.errors] == ["provider.base_url"]
+
+
+@pytest.mark.parametrize("auth", ["none", "bearer"])
+def test_a_provider_without_a_default_needs_a_configured_base_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, auth: str
+) -> None:
+    _write(
+        tmp_path,
+        "openai",
+        schema_version=2,
+        provider=_without_base_url("openai", protocol="openai_images", auth=auth),
+    )
+    catalog = _load(tmp_path)
+    key = {"external_openai_api_key": "key"}
+
+    missing = catalog.build_providers(InvokeAIAppConfig(**key), LOGGER)["openai"]
+    set_up = catalog.build_providers(
+        InvokeAIAppConfig(**key, external_openai_base_url="https://res.example.test/"), LOGGER
+    )["openai"]
+
+    assert not missing.is_configured()
+    assert missing.get_status().message == "The base URL is not set"
+    assert "needs a base URL" in _post_url(missing, monkeypatch)
+    assert set_up.is_configured()
+    assert _post_url(set_up, monkeypatch) == "https://res.example.test/v1/images/generations"
+
+
+def test_the_key_of_a_provider_without_a_default_goes_only_to_the_configured_origin(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "openai",
+        schema_version=2,
+        provider={**_without_base_url("openai", protocol="openai_images"), "path_prefix": "/openai"},
+    )
+    provider = _load(tmp_path).build_providers(
+        InvokeAIAppConfig(external_openai_api_key="key", external_openai_base_url="https://res.example.test"), LOGGER
+    )["openai"]
+
+    assert provider._base_url() == "https://res.example.test/openai"
+    assert provider._auth_for("https://res.example.test/openai/x")["headers"] == {"Authorization": "Bearer key"}
+    assert provider._auth_for("https://other.example.test/x") == {}
+
+
 @pytest.mark.parametrize("auth", ["bearer", "none", "header:X-Api-Key", "query:key"])
 def test_the_auth_modes_of_a_provider_file_are_accepted(tmp_path: Path, auth: str) -> None:
     _write(tmp_path, provider={**_provider("atlascloud"), "auth": auth})
@@ -895,6 +968,95 @@ def test_a_numeric_spelling_of_a_private_address_is_a_private_host(host: str) ->
     from invokeai.app.services.external_generation.external_catalog_schema import validate_base_url
 
     assert validate_base_url(host) == host
+
+
+def test_a_version_1_file_still_loads_beside_a_version_2_one(tmp_path: Path) -> None:
+    _write(tmp_path, "atlascloud", schema_version=1)
+    _write(
+        tmp_path,
+        "openai",
+        schema_version=2,
+        provider={"id": "openai", "name": "O", "protocol": "openai_images", "base_url": "https://o"},
+        models=[_model("m")],
+    )
+
+    catalog = _load(tmp_path)
+
+    assert catalog.errors == []
+    assert set(catalog.providers) == {"atlascloud", "openai"}
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "message"),
+    [
+        ({"modes": ["txt2img", "inpaint"]}, "needs a mask_format"),
+        ({"modes": ["inpaint"], "mask_format": "none"}, "needs a mask_format"),
+        ({"modes": ["img2img"], "min_input_images": 3, "max_reference_images": 2}, r"min_input_images \(3\)"),
+    ],
+)
+def test_a_model_with_impossible_capabilities_is_refused_by_name(
+    tmp_path: Path, capabilities: dict[str, Any], message: str
+) -> None:
+    _write(tmp_path, "atlascloud", models=[_model("good"), _model("bad", capabilities=capabilities)])
+
+    catalog = _load(tmp_path)
+
+    assert [m.provider_model_id for m in catalog.models] == ["good"]
+    assert len(catalog.errors) == 1
+    assert catalog.errors[0].provider_model_id == "bad"
+    assert re.search(message, catalog.errors[0].message)
+
+
+def test_inpaint_with_a_mask_format_and_a_consistent_input_range_load(tmp_path: Path) -> None:
+    capabilities = {"modes": ["inpaint"], "mask_format": "binary", "min_input_images": 1, "max_reference_images": 1}
+    _write(
+        tmp_path,
+        "gemini",
+        provider={"id": "gemini", "name": "G", "protocol": "gemini_generate_content", "base_url": "https://g.test"},
+        models=[_model("ok", capabilities=capabilities)],
+    )
+
+    assert _load(tmp_path).errors == []
+
+
+_INPAINT_ALPHA = {"modes": ["inpaint"], "mask_format": "alpha"}
+_INPAINT_BINARY = {"modes": ["inpaint"], "mask_format": "binary"}
+
+
+@pytest.mark.parametrize(
+    ("protocol", "capabilities", "profile", "named"),
+    [
+        ("atlas_predictions", _INPAINT_BINARY, None, "mask_format 'binary'"),
+        ("dashscope", _INPAINT_BINARY, {"endpoint": "sync"}, "mask_format 'binary'"),
+        ("seedream", _INPAINT_ALPHA, None, "mask_format 'alpha'"),
+        ("minimax_images", _INPAINT_ALPHA, None, "mask_format 'alpha'"),
+        ("gemini_generate_content", _INPAINT_ALPHA, None, "mask_format 'alpha'"),
+        ("openai_images", _INPAINT_BINARY, None, "mask_format 'binary'"),
+        ("openai_images", {"supports_negative_prompt": True}, None, "supports_negative_prompt"),
+        ("dashscope", {"supports_steps": True}, {"endpoint": "sync"}, "supports_steps"),
+        ("gemini_generate_content", {"supports_guidance": True}, None, "supports_guidance"),
+        ("seedream", {"supports_strength": True}, None, "supports_strength"),
+        ("dashscope", {"modes": ["txt2img", "img2img"]}, {"endpoint": "async"}, "mode 'img2img'"),
+        ("dashscope", {"supports_reference_images": True}, {"endpoint": "async"}, "supports_reference_images"),
+    ],
+)
+def test_a_model_declaring_what_its_protocol_does_not_send_is_refused(
+    tmp_path: Path, protocol: str, capabilities: dict[str, Any], profile: dict[str, Any] | None, named: str
+) -> None:
+    extra = {} if profile is None else {"protocol_profile": profile}
+    good = {"protocol_profile": {"endpoint": "sync"}} if protocol == "dashscope" else {}
+    _write(
+        tmp_path,
+        "own",
+        provider={"id": "own", "name": "Own", "protocol": protocol, "base_url": "https://own.test"},
+        models=[_model("good", **good), _model("bad", capabilities=capabilities, **extra)],
+    )
+
+    catalog = _load(tmp_path)
+
+    assert [m.provider_model_id for m in catalog.models] == ["good"]
+    assert [(e.provider_model_id, e.location) for e in catalog.errors] == [("bad", "models[1].capabilities")]
+    assert named in catalog.errors[0].message
 
 
 _BROKEN_TEXT = "x\ud800"

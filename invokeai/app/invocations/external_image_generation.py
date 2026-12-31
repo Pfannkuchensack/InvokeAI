@@ -53,12 +53,20 @@ class BaseExternalImageGenerationInvocation(BaseInvocation, WithMetadata, WithBo
     height: int = InputField(default=1024, gt=0, description=FieldDescriptions.height)
     image_size: str | None = InputField(default=None, description="Image size preset (e.g. 1K, 2K, 4K)")
     init_image: ImageField | None = InputField(default=None, description="Init image for img2img/inpaint")
-    mask_image: ImageField | None = InputField(default=None, description="Mask image for inpaint")
+    mask_image: ImageField | None = InputField(
+        default=None,
+        description="Mask image for inpaint: black marks the area to regenerate, white the area to keep (the canvas "
+        "mask convention).",
+    )
     reference_images: list[ImageField] = InputField(default=[], description="Reference images")
 
     def cache_revision_model_key(self) -> str | None:
         model = getattr(self, "model", None)
         return model.key if model is not None else None
+
+    def _build_sampling_fields(self) -> dict[str, Any]:
+        """The negative prompt, steps, guidance and strength of the request; only the generic node has them."""
+        return {}
 
     def _build_provider_options(self) -> dict[str, Any] | None:
         """The model options of the request; provider-specific subclasses build them from their typed fields."""
@@ -112,6 +120,7 @@ class BaseExternalImageGenerationInvocation(BaseInvocation, WithMetadata, WithBo
             metadata=self._build_request_metadata(),
             provider_options=self._build_provider_options(),
             ignore_unknown_options=self.ignore_unknown_options,
+            **self._build_sampling_fields(),
         )
 
         if context.util.is_canceled():
@@ -204,12 +213,27 @@ def _sent_options(prefix: str, effective_options: dict[str, Any] | None) -> dict
     title="External Image Generation",
     tags=["external", "generation"],
     category="image",
-    version="1.0.0",
+    version="1.1.0",
 )
 class ExternalImageGenerationInvocation(BaseExternalImageGenerationInvocation):
     """Generate images using any external model. The model's catalog entry declares which options it takes."""
 
     init_image_implies_img2img = True
+
+    negative_prompt: str | None = InputField(
+        default=None, description="What the image should not show. Dropped for a model that takes none."
+    )
+    steps: int | None = InputField(
+        default=None, description="Number of denoising steps. Dropped for a model that takes none."
+    )
+    guidance: float | None = InputField(
+        default=None, description="Guidance scale. Dropped for a model that takes none."
+    )
+    strength: float | None = InputField(
+        default=None,
+        description="Denoising strength of img2img and inpaint. Dropped for a model that takes none, and when "
+        "there is no init image.",
+    )
 
     provider_options: dict[str, Any] = InputField(
         default={},
@@ -228,6 +252,14 @@ class ExternalImageGenerationInvocation(BaseExternalImageGenerationInvocation):
     def set_dynamic_input(self, field_name: str, value: Any) -> None:
         # Replace the dict rather than mutating it: the default `{}` and direct values may be shared with the graph.
         self.provider_options = {**self.provider_options, field_name.removeprefix(EXTERNAL_OPTION_FIELD_PREFIX): value}
+
+    def _build_sampling_fields(self) -> dict[str, Any]:
+        return {
+            "negative_prompt": self.negative_prompt,
+            "steps": self.steps,
+            "guidance": self.guidance,
+            "strength": self.strength,
+        }
 
     def _build_provider_options(self) -> dict[str, Any]:
         return dict(self.provider_options)

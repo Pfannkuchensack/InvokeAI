@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from invokeai.app.services.external_generation.errors import (
-    ExternalProviderRateLimitError,
     ExternalProviderRequestError,
 )
 from invokeai.app.services.external_generation.external_generation_common import (
@@ -11,7 +10,11 @@ from invokeai.app.services.external_generation.external_generation_common import
 )
 from invokeai.app.services.external_generation.external_options import write_request_options
 from invokeai.app.services.external_generation.image_utils import decode_image_base64, encode_image_base64
-from invokeai.app.services.external_generation.protocols.base import ExternalProtocol, ExternalProtocolProfile
+from invokeai.app.services.external_generation.protocols.base import (
+    ExternalProtocol,
+    ExternalProtocolProfile,
+    rate_limit_error,
+)
 
 # The batch rule for a model whose profile does not say (`batch` unset), which covers installs without a catalog
 # entry; catalog models state `batch` themselves.
@@ -30,6 +33,9 @@ class SeedreamProfile(ExternalProtocolProfile):
     not say follows the model-ID prefix rule below."""
 
     batch: bool | None = None
+    # Whether a batch model takes `sequential_image_generation` (several images from one request). The 5.x models
+    # after 5.0 do not: they make one image per request, and the model's catalog entry limits `num_images` to 1.
+    sequential: bool = True
 
 
 class SeedreamProtocol(ExternalProtocol):
@@ -60,7 +66,7 @@ class SeedreamProtocol(ExternalProtocol):
             payload["seed"] = request.seed
 
         # Batch generation for 4.x/5.x models
-        if is_batch_model:
+        if is_batch_model and self._profile(request).sequential:
             if request.num_images > 1:
                 payload["sequential_image_generation"] = "auto"
                 payload["sequential_image_generation_options"] = {"max_images": request.num_images}
@@ -85,11 +91,7 @@ class SeedreamProtocol(ExternalProtocol):
 
         if not response.ok:
             if response.status_code == 429:
-                retry_after = _parse_retry_after(response.headers.get("retry-after"))
-                raise ExternalProviderRateLimitError(
-                    f"Seedream rate limit exceeded. {f'Retry after {retry_after:.0f}s.' if retry_after else 'Please try again later.'}",
-                    retry_after=retry_after,
-                )
+                raise rate_limit_error("Seedream", response)
             raise ExternalProviderRequestError(
                 f"Seedream request failed with status {response.status_code}: {response.text}"
             )
@@ -145,12 +147,3 @@ class SeedreamProtocol(ExternalProtocol):
             seed_used=request.seed,
             provider_metadata=provider_metadata,
         )
-
-
-def _parse_retry_after(value: str | None) -> float | None:
-    if not value:
-        return None
-    try:
-        return float(value)
-    except ValueError:
-        return None

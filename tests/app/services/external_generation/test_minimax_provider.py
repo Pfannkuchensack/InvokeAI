@@ -267,7 +267,6 @@ def test_edits_keep_the_credentials_selected_before_encoding(
         ({"width": 4096, "height": 4096, "num_images": 5}, "80,000,000"),
         ({"num_images": 11}, "at most 10"),
         ({"prompt": " "}, "prompt"),
-        ({"mask_image": Image.new("L", (128, 128))}, "without masks"),
         ({"reference_images": [ExternalReferenceImage(Image.new("RGB", (127, 128)))]}, "edit inputs"),
         ({"reference_images": [ExternalReferenceImage(Image.new("RGB", (640, 128)))]}, "aspect ratio"),
         (
@@ -290,6 +289,19 @@ def test_rejects_invalid_requests_before_sending(
     monkeypatch.setattr(requests, "post", post)
     with pytest.raises(ExternalProviderCapabilityError, match=message):
         _service().generate(replace(generation_request, **updates))
+    post.assert_not_called()
+
+
+def test_the_protocol_refuses_a_mask(
+    monkeypatch: pytest.MonkeyPatch, generation_request: ExternalGenerationRequest
+) -> None:
+    # The service drops a mask outside inpaint before the protocol runs, so this reaches the protocol directly.
+    post = Mock()
+    monkeypatch.setattr(requests, "post", post)
+    config = InvokeAIAppConfig(external_providers={"minimax": ExternalProviderCredentials(api_key="test-key")})
+    provider = build_provider("minimax", config, logging.getLogger(__name__))
+    with pytest.raises(ExternalProviderCapabilityError, match="without masks"):
+        provider.generate(replace(generation_request, mask_image=Image.new("L", (128, 128))))
     post.assert_not_called()
 
 

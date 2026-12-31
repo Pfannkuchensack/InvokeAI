@@ -240,8 +240,8 @@ def test_the_overlay_carries_options_and_the_total_image_limit_but_stored_record
 @pytest.mark.parametrize(
     ("source", "provider_model_id", "options"),
     [
-        ("external://custom/mine", "gpt-image-1", ["quality", "background", "input_fidelity"]),
-        ("external://openai/gpt-image-1", "not-in-catalog", None),
+        ("external://custom/mine", "gpt-image-2", ["quality", "background"]),
+        ("external://openai/gpt-image-2", "not-in-catalog", None),
     ],
 )
 def test_the_overlaid_options_follow_the_ids_generation_uses_not_the_source(
@@ -573,13 +573,11 @@ def _post(monkeypatch: pytest.MonkeyPatch, payload: dict[str, Any]) -> list[dict
 def test_openai_options_reach_the_generations_body_and_auto_is_left_out(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = _post(monkeypatch, {"data": [{"b64_json": _png()}]})
 
-    result = _service("openai").generate(
-        _request("openai", "gpt-image-1", {"quality": "high", "background": "auto", "input_fidelity": "high"})
-    )
+    result = _service("openai").generate(_request("openai", "gpt-image-2", {"quality": "high", "background": "auto"}))
 
     assert calls[0]["url"].endswith("/v1/images/generations")
     assert calls[0]["json"] == {
-        "model": "gpt-image-1",
+        "model": "gpt-image-2",
         "prompt": "p",
         "n": 1,
         "size": "1024x1024",
@@ -589,30 +587,29 @@ def test_openai_options_reach_the_generations_body_and_auto_is_left_out(monkeypa
     assert result.effective_options == {"quality": "high", "background": "auto"}
 
 
-def test_openai_input_fidelity_is_sent_in_the_edits_form_only(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_openai_options_are_sent_in_the_edits_form(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = _post(monkeypatch, {"data": [{"b64_json": _png()}]})
     reference = ExternalReferenceImage(image=Image.new("RGB", (8, 8), "red"))
 
     result = _service("openai").generate(
         _request(
             "openai",
-            "gpt-image-1",
-            {"background": "transparent", "input_fidelity": "low"},
+            "gpt-image-2",
+            {"background": "opaque"},
             reference_images=[reference],
         )
     )
 
     assert calls[0]["url"].endswith("/v1/images/edits")
     assert calls[0]["data"] == {
-        "model": "gpt-image-1",
+        "model": "gpt-image-2",
         "prompt": "p",
         "n": 1,
         "size": "1024x1024",
         "output_format": "png",
-        "background": "transparent",
-        "input_fidelity": "low",
+        "background": "opaque",
     }
-    assert result.effective_options == {"quality": "auto", "background": "transparent", "input_fidelity": "low"}
+    assert result.effective_options == {"quality": "auto", "background": "opaque"}
 
 
 def test_gemini_options_go_into_the_generation_config(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -654,10 +651,10 @@ def test_seedream_sends_the_watermark_and_nests_the_prompt_optimizer(monkeypatch
 def test_an_invalid_option_never_reaches_the_provider(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = _post(monkeypatch, {"data": [{"b64_json": _png()}]})
 
-    with pytest.raises(ExternalProviderCapabilityError, match="option 'quality' of gpt-image-1"):
-        _service("openai").generate(_request("openai", "gpt-image-1", {"quality": "ultra"}))
-    with pytest.raises(ExternalProviderCapabilityError, match="Unknown option 'guidance_scale' for dall-e-3"):
-        _service("openai").generate(_request("openai", "dall-e-3", {"guidance_scale": 3}))
+    with pytest.raises(ExternalProviderCapabilityError, match="option 'quality' of gpt-image-2"):
+        _service("openai").generate(_request("openai", "gpt-image-2", {"quality": "ultra"}))
+    with pytest.raises(ExternalProviderCapabilityError, match="Unknown option 'guidance_scale' for gpt-image-2"):
+        _service("openai").generate(_request("openai", "gpt-image-2", {"guidance_scale": 3}))
 
     assert calls == []
 
@@ -733,7 +730,7 @@ def test_max_total_images_counts_inputs_and_outputs_for_any_protocol(tmp_path: P
         provider_model_id="limited",
         capabilities=ExternalModelCapabilities(modes=["txt2img", "img2img"], max_total_images=4),
     )
-    base = _request("openai", "gpt-image-1", {}, model=model)
+    base = _request("openai", "gpt-image-2", {}, model=model)
     init = Image.new("RGB", (8, 8))
 
     service.generate(base.__class__(**{**base.__dict__, "num_images": 3, "init_image": init, "mode": "img2img"}))
@@ -780,7 +777,7 @@ def test_output_size_limits_refuse_before_the_provider_is_called(
 ) -> None:
     provider = _FakeProvider()
     service, model = _limited_service(provider, tmp_path, **limits)
-    request = _request("openai", "gpt-image-1", {}, model=model, width=size[0], height=size[1])
+    request = _request("openai", "gpt-image-2", {}, model=model, width=size[0], height=size[1])
 
     if message is None:
         service.generate(request)
@@ -800,7 +797,7 @@ def test_max_input_images_counts_the_init_image_with_the_references(
     image = Image.new("RGB", (8, 8))
     request = _request(
         "openai",
-        "gpt-image-1",
+        "gpt-image-2",
         {},
         model=model,
         mode="img2img" if init else "txt2img",

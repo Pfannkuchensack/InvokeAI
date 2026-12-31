@@ -474,6 +474,14 @@ class ExternalCatalog:
                 path, exc, "provider", (named or self._provider_of_file.get(path.name), None), provider_level=True
             )
             return None
+        if provider.base_url is None and version < 2:
+            self._fail_provider(
+                path,
+                "provider.base_url",
+                "a provider without a default base URL needs schema_version 2",
+                provider.id,
+            )
+            return None
         protocol = PROTOCOLS.get(provider.protocol)
         if protocol is None:
             self._fail_provider(path, "provider.protocol", f"unknown protocol '{provider.protocol}'", provider.id)
@@ -715,6 +723,11 @@ class ExternalCatalog:
             except ValidationError as exc:
                 self._fail_validation(path, exc, f"{prefix}.protocol_profile", ids)
                 return
+        unsupported = protocol.unsupported_capabilities(model.capabilities, profile)
+        if unsupported:
+            message = f"the '{protocol.protocol_id}' protocol does not send: {', '.join(unsupported)}"
+            self._fail(path, f"{prefix}.capabilities", message, ids)
+            return
         options = self._resolve_options(path, f"{prefix}.options", provider, model.options, ids)
         if options is None:
             return

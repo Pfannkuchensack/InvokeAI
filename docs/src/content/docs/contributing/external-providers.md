@@ -51,9 +51,9 @@ dialog shows.
 | Protocol | Profile fields | Without a profile |
 | --- | --- | --- |
 | `openai_images` | `api_family` (`gpt_image` or `dall_e`), `timeout_seconds` | DALL-E request format, 120 s timeout |
-| `atlas_predictions` | `size_style`, `size_presets`, `num_images_field`, `supports_seed`, `resolution_field` | the explicit-size schema |
-| `dashscope` | `endpoint` (`sync` or `async`) | the request is refused: the model needs a catalog entry with an `endpoint` |
-| `seedream` | `batch` | batch follows the model-ID prefix rule in `protocols/seedream.py` |
+| `atlas_predictions` | `size_style`, `size_presets`, `num_images_field`, `supports_seed`, `resolution_field`, `image_field`, `image_field_style`, `image_transport` | the explicit-size schema, no image inputs |
+| `dashscope` | `endpoint` (`sync` or `async`), `enable_interleave` | the request is refused: the model needs a catalog entry with an `endpoint` |
+| `seedream` | `batch`, `sequential` | batch follows the model-ID prefix rule in `protocols/seedream.py`; sequential generation on |
 | `gemini_generate_content` | none | none |
 | `minimax_images` | none | none |
 
@@ -155,7 +155,7 @@ model record whose `source` names no catalog model therefore cannot carry them.
 
 ### File format
 
-Every catalog file is `{"schema_version": 1, "revision": 1, "provider": {...}, "models": [...]}`:
+Every catalog file is `{"schema_version": 2, "revision": 1, "provider": {...}, "models": [...]}`:
 
 - `revision`: an integer of at least 1, raised by one with every change to the file. Official files (the ones in
   `catalog/` and in the online catalog) must carry it; an admin's own files may omit it. It decides whether a file is
@@ -163,7 +163,11 @@ Every catalog file is `{"schema_version": 1, "revision": 1, "provider": {...}, "
 - `$schema` (optional) names the JSON Schema of the file for editors; the loader ignores it.
 - `provider`: `id`, `name`, `protocol`, `base_url`, and optionally `description`, `auth`, `extra_headers`,
   `extra_query`, `path_prefix`, `option_sets` and `min_invoke_version`. A base URL the admin configured overrides
-  `base_url`. See "Authentication and base URLs" below.
+  `base_url`. Omit `base_url` for a provider that has no shared endpoint (one URL per customer, such as
+  `https://<resource>.services.ai.azure.com`): the admin must then set the base URL on the provider's key card, and
+  the provider counts as not configured until they do. Such a file needs `schema_version` 2; in a version 1 file the
+  missing `base_url` is an error of the file, so an Invoke that reads only version 1 refuses it. See "Authentication
+  and base URLs" below.
 - A file with no `provider` block carries only `models`, for a provider that another file defines. It names the
   provider once in a file-level `provider_id`, or in a `provider_id` on each model. A model of a file that has a
   `provider` block belongs to that provider.
@@ -173,7 +177,7 @@ Every catalog file is `{"schema_version": 1, "revision": 1, "provider": {...}, "
   installed, and generating with it fails with the version it needs. Locked models are written to the log, not
   listed in the UI. Only the major.minor.patch of the running version counts, so pre-release, dev and post builds count
   as their release (`7.2.0rc1` and `7.2.0.post1` are `7.2.0`).
-- A file with a `schema_version` newer than this Invoke reads is skipped as a whole.
+- A file with a `schema_version` newer than this Invoke reads is skipped as a whole. Version 2 is the first with the sampling fields (`supports_strength`, `min_input_images`, `steps` / `guidance` / `strength` controls and defaults) and the image-input profile fields; this Invoke reads versions 1 and 2, and the bundled files are version 2, so an Invoke that only reads version 1 keeps its own copy.
 
 Loading never stops startup. A file, provider or model that does not validate is skipped and logged with the file name
 and the JSON location, and the other models stay usable. The admin sees the same errors in the Model Manager. A provider
@@ -348,6 +352,10 @@ because it can also come from the environment or a file. A stored override that 
 returned as `base_url_error` on `GET /external_providers/config` (the reason never repeats the URL), and refused in
 generation.
 
+A provider without a default `base_url` is not configured, whatever its `auth`, until the admin has set one:
+`GET /external_providers/config` returns `default_base_url: null` and `requires_base_url: true` for it, its status
+message says the base URL is not set, and a request without one fails with a message that points at the key card.
+
 Error messages from a provider (response bodies included) are scrubbed of the key for you: `ExternalProtocol` wraps
 every `generate()` of its subclasses. A key whose provider file is gone has no key card; it can only be cleared in
 `api_keys.yaml`. Keys saved by this version are written in the new format only, so a downgrade to 7.0 needs them
@@ -370,7 +378,45 @@ These flags directly control UI visibility and request payload fields:
 - `supports_steps`
 - `supports_reference_images`
 
-`supports_steps` is especially important: if `False`, steps are hidden for that model and `steps` is sent as `null`.
+`supports_negative_prompt` is false unless the entry says otherwise. A request value for a field the model does not
+support (`negative_prompt`, `steps`, `guidance`, `strength`, which also needs an init image, and `seed`) is dropped by the
+service with a debug log. The range of `steps`, `guidance` and `strength` is the `number_input_min` / `number_input_max`
+of the model's `steps`, `guidance` or `strength` control in `panel_schema.generation`; the service rejects a value
+outside it, and the web UI shows the control with that range. Defaults go in `default_settings`.
+
+A protocol sends only some mask formats and sampling fields, and the loader refuses a model that declares one of these
+that its protocol would leave out:
+
+| Protocol | `mask_format` | `supports_negative_prompt` | `supports_steps`, `supports_guidance`, `supports_strength` |
+| --- | --- | --- | --- |
+| `openai_images` | `alpha` | no | no |
+| `gemini_generate_content` | `binary` | no | no |
+| `dashscope` | none | yes | no |
+| `atlas_predictions` | none | yes | yes |
+| `seedream`, `minimax_images` | none | no | no |
+
+A `dashscope` model with the `async` endpoint also takes no input images, so it has only `txt2img`.
+
+`supports_seed` is not checked, so declare it only for a protocol that sends the seed. `gemini_generate_content`,
+`openai_images` and `minimax_images` never send one, although the bundled Gemini models declare `supports_seed`.
+`seedream` sends none for `batch` models, and `atlas_predictions` none for a profile with `supports_seed: false`.
+
+Other capabilities that shape a request:
+
+- `max_reference_images` bounds the init image and the reference images together; `min_input_images` is the fewest a
+  request needs in every mode, for models that only edit (it also lets Generate run with reference images alone).
+- `mask_format` says what a model takes as a mask: `alpha` (RGBA PNG, transparent where the model regenerates) or
+  `binary` (white where it regenerates). Callers pass Invoke's convention, black = regenerate, white = keep; the
+  service converts it once (`image_utils.mask_to_provider_format`) before the protocol sees it, at the size of the init
+  image, thresholded at 128. A mask that regenerates nothing is a capability error, and a mask outside `inpaint` mode is
+  dropped. A model with `inpaint` in `modes` must have a `mask_format` other than `none`.
+- The Atlas Cloud profile names the payload fields of image inputs: `image_field` (init image first, then references),
+  `image_field_style` (`single` takes one image, `list` takes all), `image_transport` (`data_uri`, or `upload` to post
+  each image to `/api/v1/model/uploadMedia` first and send the returned `download_url`).
+- Gemini tags the base image and the mask of a `binary` model with `imageMetadata.referenceType`
+  (`BASE_IMAGE`, `MASK`); the spelling of those keys is one table in `gemini_generate_content.py`.
+- The Seedream profile's `sequential: false` leaves out `sequential_image_generation` for models that make one image per
+  request; give such a model `max_images_per_request: 1`.
 
 ### Source string stability
 
@@ -390,7 +436,7 @@ The catalog loader rejects a duplicate `provider_model_id` within a provider.
 ### Install behavior notes
 
 - Catalog models are listed as starter models and managed in **External Providers** setup (not the regular Starter Models tab).
-- Canvas compiles `txt2img` and `img2img` for external models; `inpaint` is refused on Canvas because its keep-mask does not match any provider's edit-mask contract (the workflow editor nodes still accept `mask_image`). For a model with `resolution_presets`, `aspect_ratio_sizes` or `allowed_aspect_ratios`, the Canvas requests one of the model's own sizes (the closest aspect ratio, then the smallest size covering the bounding box). `_bucket_request` passes a fixed size or an exact multiple of an allowed ratio through unchanged; a resolution preset whose rounded size is off its exact ratio may be nudged by a pixel, which is harmless because the provider sizes its output from the ratio and the preset's name. A `txt2img` result is scaled to cover the bounding box and center-cropped; an `img2img` init image is resized to the request size and the result resized back. Keep these capabilities accurate: the crop is planned from them.
+- Canvas compiles `txt2img` and `img2img` for external models, and inpaint and outpaint for models whose `modes` include `inpaint` (it passes the Canvas mask, black = regenerate, to the node; the backend converts it per `mask_format`). A model without `inpaint` keeps the refusal. For a model with `resolution_presets`, `aspect_ratio_sizes` or `allowed_aspect_ratios`, the Canvas requests one of the model's own sizes (the closest aspect ratio, then the smallest size covering the bounding box). `_bucket_request` passes a fixed size or an exact multiple of an allowed ratio through unchanged; a resolution preset whose rounded size is off its exact ratio may be nudged by a pixel, which is harmless because the provider sizes its output from the ratio and the preset's name. A `txt2img` result is scaled to cover the bounding box and center-cropped; an `img2img` init image is resized to the request size and the result resized back. Keep these capabilities accurate: the crop is planned from them.
 - Catalog models auto-install when a provider is configured (a provider with `auth: none` always is), except models the
   admin deleted: deleting an external model remembers its source (`external_models.dismissed` in the app settings)
   and auto-install skips it. Installing the model again through `POST /api/v2/models/install` takes it off that list.

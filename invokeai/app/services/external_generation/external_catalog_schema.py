@@ -13,7 +13,7 @@ import socket
 from typing import Any
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from invokeai.backend.model_manager.configs.external_api import (
     ExternalApiModelDefaultSettings,
@@ -21,7 +21,7 @@ from invokeai.backend.model_manager.configs.external_api import (
     ExternalModelPanelSchema,
 )
 
-SUPPORTED_SCHEMA_VERSION = 1
+SUPPORTED_SCHEMA_VERSION = 2
 
 # `http` is for servers on the admin's own machine or network, such as a local OpenAI-compatible server.
 _LOCAL_SUFFIXES = (".lan", ".local", ".internal", ".home.arpa")
@@ -86,9 +86,12 @@ class CatalogProvider(BaseModel):
     name: str = Field(min_length=1)
     description: str | None = Field(default=None, description="One line about the provider, shown beside its API key")
     protocol: str = Field(min_length=1, description="ID of the protocol class that speaks to this provider")
-    base_url: str = Field(
+    base_url: str | None = Field(
+        default=None,
         min_length=1,
-        description="Default API base URL; a configured base URL overrides it. An absolute `https://` URL without "
+        description="Default API base URL; a configured base URL overrides it. Omit it for a provider that has no "
+        "shared endpoint (one URL per customer): the admin must then set the base URL, and the file needs "
+        "`schema_version` 2, so that an Invoke that reads only version 1 refuses it. An absolute `https://` URL without "
         "query, fragment or credentials (`http://` only for hosts on this machine or a private network: localhost, "
         "loopback, private and link-local addresses, names without a dot, and names ending in `.lan`, `.local`, "
         "`.internal` or `.home.arpa`).",
@@ -125,8 +128,8 @@ class CatalogProvider(BaseModel):
 
     @field_validator("base_url")
     @classmethod
-    def _check_base_url(cls, value: str) -> str:
-        return validate_base_url(value)
+    def _check_base_url(cls, value: str | None) -> str | None:
+        return None if value is None else validate_base_url(value)
 
     @field_validator("auth")
     @classmethod
@@ -176,6 +179,20 @@ class CatalogModel(BaseModel):
     min_invoke_version: str | None = Field(default=None, description="Oldest Invoke that can use this model")
 
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def _check_capabilities(self) -> "CatalogModel":
+        """Combinations of capabilities that cannot work. They are checked here, not on `ExternalModelCapabilities`,
+        which stored records parse too."""
+        capabilities = self.capabilities
+        if "inpaint" in capabilities.modes and capabilities.mask_format == "none":
+            raise ValueError("capabilities: a model with the 'inpaint' mode needs a mask_format of 'alpha' or 'binary'")
+        minimum, maximum = capabilities.min_input_images, capabilities.max_reference_images
+        if minimum is not None and maximum is not None and minimum > maximum:
+            raise ValueError(
+                f"capabilities: min_input_images ({minimum}) is more than max_reference_images ({maximum})"
+            )
+        return self
 
 
 class CatalogFile(BaseModel):

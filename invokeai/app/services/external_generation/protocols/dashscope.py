@@ -16,8 +16,13 @@ from invokeai.app.services.external_generation.external_generation_common import
 )
 from invokeai.app.services.external_generation.external_options import write_request_options
 from invokeai.app.services.external_generation.image_utils import decode_image_base64, encode_image_base64
-from invokeai.app.services.external_generation.protocols.base import ExternalProtocol, ExternalProtocolProfile
+from invokeai.app.services.external_generation.protocols.base import (
+    ExternalProtocol,
+    ExternalProtocolProfile,
+    rate_limit_error,
+)
 from invokeai.app.util.ssrf import UnsafeDownloadURLException, build_guarded_session
+from invokeai.backend.model_manager.configs.external_api import ExternalModelCapabilities
 
 
 class DashScopeProfile(ExternalProtocolProfile):
@@ -25,6 +30,9 @@ class DashScopeProfile(ExternalProtocolProfile):
     the async image-generation endpoint with a flat prompt and task polling. A model without an endpoint is refused."""
 
     endpoint: Literal["sync", "async"] | None = None
+    # Sent as `parameters.enable_interleave` when set. The Wan image models (`wan2.6-image` and later) take it:
+    # `false` selects image editing and generation, `true` interleaved text and image output.
+    enable_interleave: bool | None = None
 
 
 _TASK_POLL_INTERVAL = 5  # seconds
@@ -39,6 +47,19 @@ _RETRY_BACKOFF_BASE = 2.0  # seconds
 class DashScopeProtocol(ExternalProtocol):
     protocol_id = "dashscope"
     Profile = DashScopeProfile
+    sampling_fields = frozenset({"negative_prompt"})
+
+    @classmethod
+    def unsupported_capabilities(
+        cls, capabilities: ExternalModelCapabilities, profile: ExternalProtocolProfile | None
+    ) -> list[str]:
+        unsupported = super().unsupported_capabilities(capabilities, profile)
+        # The task endpoint takes a prompt only; input images would be left out.
+        if isinstance(profile, DashScopeProfile) and profile.endpoint == "async":
+            unsupported.extend(f"mode '{mode}' (async endpoint)" for mode in capabilities.modes if mode != "txt2img")
+            if capabilities.supports_reference_images:
+                unsupported.append("supports_reference_images (async endpoint)")
+        return unsupported
 
     def generate(self, request: ExternalGenerationRequest) -> ExternalGenerationResult:
         self._ensure_configured("Alibaba Cloud DashScope")
@@ -71,10 +92,12 @@ class DashScopeProtocol(ExternalProtocol):
 
         content: list[dict[str, str]] = []
 
-        # Reference images: DashScope multimodal accepts up to 3 input images for the
-        # qwen-image-edit family; we let the API surface its own limit if exceeded.
-        for ref in request.reference_images:
-            content.append({"image": f"data:image/png;base64,{encode_image_base64(ref.image)}"})
+        # Input images, the init image first. The model's `max_reference_images` bounds them; the API surfaces any
+        # limit the catalog does not know.
+        input_images = [request.init_image] if request.init_image is not None else []
+        input_images.extend(ref.image for ref in request.reference_images)
+        for image in input_images:
+            content.append({"image": f"data:image/png;base64,{encode_image_base64(image)}"})
 
         content.append({"text": request.prompt})
 
@@ -86,6 +109,11 @@ class DashScopeProtocol(ExternalProtocol):
         }
         if request.seed is not None:
             parameters["seed"] = request.seed
+        if request.negative_prompt is not None:
+            parameters["negative_prompt"] = request.negative_prompt
+        enable_interleave = self._profile(request).enable_interleave
+        if enable_interleave is not None:
+            parameters["enable_interleave"] = enable_interleave
 
         payload: dict[str, object] = {
             "model": model_id,
@@ -131,6 +159,8 @@ class DashScopeProtocol(ExternalProtocol):
         }
         if request.seed is not None:
             parameters["seed"] = request.seed
+        if request.negative_prompt is not None:
+            parameters["negative_prompt"] = request.negative_prompt
 
         input_data: dict[str, object] = {"prompt": request.prompt}
 
@@ -176,13 +206,23 @@ class DashScopeProtocol(ExternalProtocol):
             if elapsed > _TASK_POLL_TIMEOUT:
                 raise ExternalProviderRequestError(f"DashScope task {task_id} timed out after {_TASK_POLL_TIMEOUT}s")
 
-            response = self._get_with_retry(task_url, headers={}, timeout=30, label="DashScope task poll")
+            response = self._get_job_status(
+                task_url,
+                job=f"DashScope task {task_id}",
+                headers={},
+                timeout=30,
+                interval=_TASK_POLL_INTERVAL,
+                deadline=start_time + _TASK_POLL_TIMEOUT,
+            )
             if not response.ok:
                 raise ExternalProviderRequestError(
-                    f"DashScope task poll failed with status {response.status_code}: {response.text}"
+                    f"DashScope task {task_id} poll failed with status {response.status_code}: {response.text}"
                 )
 
-            data = response.json()
+            try:
+                data = response.json()
+            except ValueError:
+                raise ExternalProviderRequestError(f"DashScope task {task_id} poll returned invalid JSON") from None
             output = data.get("output", {})
             status = output.get("task_status")
 
@@ -191,7 +231,15 @@ class DashScopeProtocol(ExternalProtocol):
                 first_poll = False
 
             if status == "SUCCEEDED":
-                return self._parse_async_response(output, request, request_id)
+                # The task is done and billed; its ID is how the user finds the image at DashScope.
+                try:
+                    return self._parse_async_response(output, request, request_id)
+                except ExternalProviderRequestError as exc:
+                    raise ExternalProviderRequestError(f"DashScope task {task_id}: {exc}") from exc
+                except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                    raise ExternalProviderRequestError(
+                        f"DashScope task {task_id}: output was not a valid image"
+                    ) from exc
             if status in ("FAILED", "UNKNOWN"):
                 message = output.get("message", "Unknown error")
                 raise ExternalProviderRequestError(f"DashScope task {task_id} failed: {message}")
@@ -325,41 +373,15 @@ class DashScopeProtocol(ExternalProtocol):
         timeout: int,
         label: str,
     ) -> requests.Response:
-        return self._request_with_retry("POST", url, headers=headers, json=json, timeout=timeout, label=label)
+        """Submit a request with limited retries on transient failures (5xx, network errors).
 
-    def _get_with_retry(
-        self,
-        url: str,
-        *,
-        headers: dict[str, str],
-        timeout: int,
-        label: str,
-    ) -> requests.Response:
-        return self._request_with_retry("GET", url, headers=headers, timeout=timeout, label=label)
-
-    def _request_with_retry(
-        self,
-        method: str,
-        url: str,
-        *,
-        headers: dict[str, str],
-        timeout: int,
-        label: str,
-        json: dict | None = None,
-    ) -> requests.Response:
-        """Issue a request with limited retries on transient failures (429/5xx, network errors).
-
-        Honors `Retry-After` for 429 responses when present. Non-retryable errors
-        (4xx other than 429, parse failures) are returned to the caller, which is
+        Non-retryable errors (4xx other than 429, parse failures) are returned to the caller, which is
         responsible for raising a meaningful ExternalProviderRequestError.
         """
         last_exc: Exception | None = None
         for attempt in range(_MAX_RETRIES + 1):
             try:
-                if method == "POST":
-                    response = requests.post(url, json=json, timeout=timeout, **self._auth_for(url, headers))
-                else:
-                    response = requests.get(url, timeout=timeout, **self._auth_for(url, headers))
+                response = requests.post(url, json=json, timeout=timeout, **self._auth_for(url, headers))
             except requests.RequestException as exc:
                 last_exc = exc
                 if attempt >= _MAX_RETRIES:
@@ -377,7 +399,9 @@ class DashScopeProtocol(ExternalProtocol):
                 continue
 
             self._refuse_redirect(response)
-            if response.status_code in _RETRY_STATUS_CODES and attempt < _MAX_RETRIES:
+            # A rate-limited submit is raised at once for the generation service to retry.
+            retryable = response.status_code in _RETRY_STATUS_CODES and response.status_code != 429
+            if retryable and attempt < _MAX_RETRIES:
                 delay = self._retry_delay(response, attempt)
                 self._logger.warning(
                     "%s got status %d on attempt %d/%d — retrying in %.1fs",
@@ -390,6 +414,8 @@ class DashScopeProtocol(ExternalProtocol):
                 time.sleep(delay)
                 continue
 
+            if response.status_code == 429:
+                raise rate_limit_error("DashScope", response)
             return response
 
         # Unreachable: the loop either returns a response or raises.
