@@ -2286,6 +2286,7 @@ const createItemMenuActions = (overrides: Partial<ImageActions>): ImageActions =
   moveImagesToBoard: vi.fn(() => Promise.resolve()),
   openItemInNewTab: vi.fn(),
   openItemInPreview: vi.fn(),
+  openImageInEdit: vi.fn(),
   openImageInPreview: vi.fn(),
   recallImageData: vi.fn(() => Promise.resolve()),
   removeBackground: vi.fn(() => Promise.resolve()),

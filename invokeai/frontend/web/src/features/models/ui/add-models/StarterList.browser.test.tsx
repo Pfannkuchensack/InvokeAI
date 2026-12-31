@@ -242,7 +242,7 @@ describe('starter row source context menus', () => {
     await act(() =>
       root.render(
         <ChakraProvider value={system}>
-          <StarterList
+          <StarterListWithStorage
             configuredExternalProviders={new Set(['localserver'])}
             canPull
             loadError={null}
