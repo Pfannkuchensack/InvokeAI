@@ -11,7 +11,13 @@ import pytest
 from PIL import Image
 
 from invokeai.app.invocations import baseinvocation
-from invokeai.app.invocations.baseinvocation import Classification
+from invokeai.app.invocations.baseinvocation import (
+    BaseInvocation,
+    BaseInvocationOutput,
+    Classification,
+    invocation,
+    invocation_output,
+)
 from invokeai.app.invocations.external_image_generation import (
     AlibabaCloudImageGenerationInvocation,
     AtlasCloudImageGenerationInvocation,
@@ -20,7 +26,7 @@ from invokeai.app.invocations.external_image_generation import (
     OpenAIImageGenerationInvocation,
     SeedreamImageGenerationInvocation,
 )
-from invokeai.app.invocations.fields import ImageField
+from invokeai.app.invocations.fields import ImageField, InputField
 from invokeai.app.invocations.model import ModelIdentifierField
 from invokeai.app.invocations.primitives import ImageCollectionOutput
 from invokeai.app.services.config.config_default import InvokeAIAppConfig
@@ -41,12 +47,33 @@ from invokeai.app.services.model_load.model_load_default import ModelLoadService
 from invokeai.app.services.model_records import ModelRecordChanges, ModelRecordServiceSQL, UnknownModelException
 from invokeai.app.services.session_processor.session_processor_common import CanceledException
 from invokeai.app.services.shared.graph import Graph, GraphExecutionState
+from invokeai.app.services.shared.invocation_context import InvocationContext
 from invokeai.backend.model_manager.configs.external_api import ExternalApiModelConfig, ExternalModelCapabilities
 from invokeai.backend.model_manager.configs.siglip import SigLIP_Diffusers_Config
 from invokeai.backend.model_manager.load.model_cache.model_cache import MODEL_LOAD_LOCK, ModelCache
 from invokeai.backend.util.logging import InvokeAILogger
 from tests.fixtures.external_catalog import CATALOG, build_provider, catalog_starter
 from tests.fixtures.sqlite_database import create_mock_sqlite_database
+from tests.test_nodes import AnyTypeTestInvocation
+
+
+@invocation_output("greedy_dynamic_input_test_output")
+class GreedyDynamicInputTestOutput(BaseInvocationOutput):
+    pass
+
+
+@invocation("greedy_dynamic_input_test", version="1.0.0")
+class GreedyDynamicInputTestInvocation(BaseInvocation):
+    """A node whose dynamic input hook also claims its real field."""
+
+    number: int = InputField(default=0)
+
+    @classmethod
+    def accepts_dynamic_input(cls, field_name: str) -> bool:
+        return True
+
+    def invoke(self, context: InvocationContext) -> GreedyDynamicInputTestOutput:
+        return GreedyDynamicInputTestOutput()
 
 
 def _build_model() -> ExternalApiModelConfig:
@@ -861,6 +888,163 @@ def test_generic_node_rejects_an_option_the_model_does_not_declare() -> None:
         )
 
 
+def _run_connected_option_graph(
+    provider_model_id: str, option_edges: dict[str, Any], direct_options: dict[str, Any] | None = None
+) -> tuple[_RecordingProvider, dict[str, Any]]:
+    """Runs the generic node in a real graph whose option inputs are fed by primitive nodes through edges."""
+    from invokeai.app.invocations.primitives import FloatInvocation, StringInvocation
+    from invokeai.app.services.shared.graph import Edge, EdgeConnection
+
+    provider_id = "openai" if provider_model_id.startswith(("gpt", "dall")) else "gemini"
+    model_config = _catalog_model(provider_id, provider_model_id)
+    provider = _RecordingProvider(provider_id)
+    context = _build_context(model_config, Image.new("RGB", (16, 16)))
+    context._services.external_generation = ExternalGenerationService(
+        {provider_id: provider}, logging.getLogger("test"), catalog=CATALOG
+    )
+    context.logger = logging.getLogger("test")
+
+    graph = Graph()
+    graph.add_node(
+        ExternalImageGenerationInvocation(
+            id="node",
+            model=ModelIdentifierField.from_config(model_config),
+            prompt="a prompt",
+            provider_options=direct_options or {},
+        )
+    )
+    for option, value in option_edges.items():
+        source = (
+            FloatInvocation(id=f"src_{option}", value=value)
+            if isinstance(value, float)
+            else StringInvocation(id=f"src_{option}", value=value)
+        )
+        graph.add_node(source)
+        graph.add_edge(
+            Edge(
+                source=EdgeConnection(node_id=source.id, field="value"),
+                destination=EdgeConnection(node_id="node", field=f"external_option::{option}"),
+            )
+        )
+
+    session = GraphExecutionState(graph=graph)
+    while (node := session.next()) is not None:
+        session.complete(node.id, node.invoke(context))
+    return provider, context.images.save.call_args.kwargs["metadata"].root
+
+
+def test_a_connected_option_reaches_the_request_and_the_metadata() -> None:
+    provider, metadata = _run_connected_option_graph("gpt-image-1", {"quality": "high"})
+
+    assert provider.requests[0].provider_options == {"quality": "high", "background": "auto"}
+    assert metadata["external_options"] == {"quality": "high", "background": "auto"}
+
+
+def test_a_connected_option_overrides_a_direct_value_for_the_same_key() -> None:
+    provider, metadata = _run_connected_option_graph(
+        "gemini-2.5-flash-image", {"temperature": 1.5}, direct_options={"temperature": 0.5}
+    )
+
+    assert provider.requests[0].provider_options == {"temperature": 1.5, "thinking_level": None}
+    assert metadata["external_options"] == {"temperature": 1.5}
+
+
+def test_a_connected_option_the_model_does_not_declare_fails_with_the_unknown_option_error() -> None:
+    with pytest.raises(ExternalProviderCapabilityError, match="Unknown option 'quality' for dall-e-3"):
+        _run_connected_option_graph("dall-e-3", {"quality": "high"})
+
+
+def test_an_iterated_option_runs_once_per_value_with_its_own_options() -> None:
+    from invokeai.app.invocations.primitives import StringCollectionInvocation
+    from invokeai.app.services.shared.graph import CollectInvocation, Edge, EdgeConnection, IterateInvocation
+
+    model_config = _catalog_model("openai", "gpt-image-1")
+    provider = _RecordingProvider("openai")
+    context = _build_context(model_config, Image.new("RGB", (16, 16)))
+    context._services.external_generation = ExternalGenerationService(
+        {"openai": provider}, logging.getLogger("test"), catalog=CATALOG
+    )
+    context.logger = logging.getLogger("test")
+
+    graph = Graph()
+    graph.add_node(StringCollectionInvocation(id="values", collection=["low", "high"]))
+    graph.add_node(IterateInvocation(id="iterate"))
+    graph.add_node(
+        ExternalImageGenerationInvocation(
+            id="node", model=ModelIdentifierField.from_config(model_config), prompt="a prompt"
+        )
+    )
+    graph.add_node(CollectInvocation(id="collect"))
+    graph.add_edge(
+        Edge(
+            source=EdgeConnection(node_id="values", field="collection"),
+            destination=EdgeConnection(node_id="iterate", field="collection"),
+        )
+    )
+    graph.add_edge(
+        Edge(
+            source=EdgeConnection(node_id="iterate", field="item"),
+            destination=EdgeConnection(node_id="node", field="external_option::quality"),
+        )
+    )
+    graph.add_edge(
+        Edge(
+            source=EdgeConnection(node_id="node", field="collection"),
+            destination=EdgeConnection(node_id="collect", field="item"),
+        )
+    )
+    graph.validate_self()
+
+    saved_options: list[dict[str, Any]] = []
+    context.images.save.side_effect = lambda **kwargs: (
+        saved_options.append(kwargs["metadata"].root["external_options"]) or SimpleNamespace(image_name="r.png")
+    )
+    session = GraphExecutionState(graph=graph)
+    while (node := session.next()) is not None:
+        session.complete(node.id, node.invoke(context))
+
+    assert [r.provider_options["quality"] for r in provider.requests] == ["low", "high"]
+    assert [o["quality"] for o in saved_options] == ["low", "high"]
+
+
+def test_a_connected_option_value_is_part_of_the_invocation_cache_key() -> None:
+    from invokeai.app.services.invocation_cache.invocation_cache_memory import MemoryInvocationCache
+
+    model = ModelIdentifierField.from_config(_catalog_model("openai", "gpt-image-1"))
+    low = ExternalImageGenerationInvocation(id="a", model=model, prompt="p")
+    high = ExternalImageGenerationInvocation(id="b", model=model, prompt="p")
+    low.set_dynamic_input("external_option::quality", "low")
+    high.set_dynamic_input("external_option::quality", "high")
+
+    assert MemoryInvocationCache.create_key(low) != MemoryInvocationCache.create_key(high)
+
+
+def test_only_the_generic_node_accepts_option_inputs() -> None:
+    assert ExternalImageGenerationInvocation.accepts_dynamic_input("external_option::quality")
+    assert not ExternalImageGenerationInvocation.accepts_dynamic_input("external_option::")
+    assert not ExternalImageGenerationInvocation.accepts_dynamic_input("quality")
+    assert not OpenAIImageGenerationInvocation.accepts_dynamic_input("external_option::quality")
+
+
+def test_a_dynamic_edge_to_a_node_that_does_not_accept_it_is_rejected() -> None:
+    from invokeai.app.invocations.primitives import StringInvocation
+    from invokeai.app.services.shared.graph import Edge, EdgeConnection
+    from invokeai.app.services.shared.graph_validation import InvalidEdgeError
+
+    graph = Graph()
+    graph.add_node(StringInvocation(id="src", value="high"))
+    graph.add_node(
+        OpenAIImageGenerationInvocation(id="node", model=ModelIdentifierField.from_config(_build_model()), prompt="p")
+    )
+    with pytest.raises(InvalidEdgeError):
+        graph.add_edge(
+            Edge(
+                source=EdgeConnection(node_id="src", field="value"),
+                destination=EdgeConnection(node_id="node", field="external_option::quality"),
+            )
+        )
+
+
 @pytest.mark.parametrize(
     "node",
     [
@@ -960,6 +1144,65 @@ def test_a_provider_node_does_not_warn_when_the_model_declares_its_options(caplo
         _run_through_service(OpenAIImageGenerationInvocation, "openai", "gpt-image-1")
 
     assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
+
+
+@pytest.mark.parametrize("option_edge_first", [True, False])
+def test_a_connected_option_wins_over_connected_provider_options_in_either_edge_order(option_edge_first: bool) -> None:
+    from invokeai.app.invocations.primitives import FloatInvocation
+    from invokeai.app.services.shared.graph import Edge, EdgeConnection
+
+    model_config = _catalog_model("gemini", "gemini-2.5-flash-image")
+    provider = _RecordingProvider("gemini")
+    context = _build_context(model_config, Image.new("RGB", (16, 16)))
+    context._services.external_generation = ExternalGenerationService(
+        {"gemini": provider}, logging.getLogger("test"), catalog=CATALOG
+    )
+    context.logger = logging.getLogger("test")
+
+    graph = Graph()
+    graph.add_node(AnyTypeTestInvocation(id="options", value={"temperature": 0.5}))
+    graph.add_node(FloatInvocation(id="temperature", value=1.5))
+    graph.add_node(
+        ExternalImageGenerationInvocation(
+            id="node", model=ModelIdentifierField.from_config(model_config), prompt="a prompt"
+        )
+    )
+    edges = [
+        Edge(
+            source=EdgeConnection(node_id="temperature", field="value"),
+            destination=EdgeConnection(node_id="node", field="external_option::temperature"),
+        ),
+        Edge(
+            source=EdgeConnection(node_id="options", field="value"),
+            destination=EdgeConnection(node_id="node", field="provider_options"),
+        ),
+    ]
+    for edge in edges if option_edge_first else reversed(edges):
+        graph.add_edge(edge)
+
+    session = GraphExecutionState(graph=graph)
+    while (node := session.next()) is not None:
+        session.complete(node.id, node.invoke(context))
+
+    assert provider.requests[0].provider_options["temperature"] == 1.5
+
+
+def test_the_dynamic_input_hook_does_not_skip_the_checks_of_a_real_field() -> None:
+    from invokeai.app.invocations.primitives import StringInvocation
+    from invokeai.app.services.shared.graph import Edge, EdgeConnection
+    from invokeai.app.services.shared.graph_validation import InvalidEdgeError
+
+    graph = Graph()
+    graph.add_node(StringInvocation(id="src", value="not a number"))
+    graph.add_node(GreedyDynamicInputTestInvocation(id="node"))
+
+    with pytest.raises(InvalidEdgeError):
+        graph.add_edge(
+            Edge(
+                source=EdgeConnection(node_id="src", field="value"),
+                destination=EdgeConnection(node_id="node", field="number"),
+            )
+        )
 
 
 class _Accepted:
