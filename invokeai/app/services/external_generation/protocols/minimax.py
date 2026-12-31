@@ -79,10 +79,10 @@ class MiniMaxImagesProtocol(ExternalProtocol):
     protocol_id = "minimax_images"
 
     def generate(self, request: ExternalGenerationRequest) -> ExternalGenerationResult:
-        api_key = self._api_key()
+        self._ensure_configured("MiniMax")
+        # The URL and the credentials are fixed before the inputs are encoded, which can take long enough for an
+        # admin to change them.
         base_url = self._base_url()
-        if not api_key:
-            raise ExternalProviderRequestError("MiniMax API key is not configured")
 
         inputs = [reference.image for reference in request.reference_images]
         if request.init_image is not None:
@@ -99,6 +99,9 @@ class MiniMaxImagesProtocol(ExternalProtocol):
             "output_compression": 100,
             "response_format": "b64_json",
         }
+        endpoint = "edits" if inputs else "generations"
+        url = f"{base_url}/v1/images/{endpoint}"
+        auth = {"allow_redirects": False, **self._auth_for(url, {"Content-Type": "application/json"})}
         if inputs:
             payload["images"] = self._encode_inputs(inputs)
         write_request_options(payload, request.declared_options, request.provider_options)
@@ -107,17 +110,11 @@ class MiniMaxImagesProtocol(ExternalProtocol):
         if inputs and len(body) > _MAX_EDIT_BODY_BYTES:
             raise ExternalProviderCapabilityError("MiniMax image edits are limited to a 64 MiB request body")
 
-        endpoint = "edits" if inputs else "generations"
-
         # Keep the read timeout above MiniMax's 600s server wait to avoid losing billed images.
         try:
-            response = requests.post(
-                f"{base_url}/v1/images/{endpoint}",
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                data=body,
-                timeout=_REQUEST_TIMEOUT,
-                allow_redirects=False,
-            )
+            # Not `_post`: its transport-error text would replace this protocol's timeout message. A redirect is
+            # never followed, and its status falls into the HTTP error mapping below.
+            response = requests.post(url, data=body, timeout=_REQUEST_TIMEOUT, **auth)
         except requests.Timeout:
             raise ExternalProviderRequestError("MiniMax image request timed out") from None
         except requests.RequestException:

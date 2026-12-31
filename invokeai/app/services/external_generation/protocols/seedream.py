@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import requests
-
 from invokeai.app.services.external_generation.errors import (
     ExternalProviderRateLimitError,
     ExternalProviderRequestError,
@@ -14,27 +12,6 @@ from invokeai.app.services.external_generation.external_generation_common import
 from invokeai.app.services.external_generation.external_options import write_request_options
 from invokeai.app.services.external_generation.image_utils import decode_image_base64, encode_image_base64
 from invokeai.app.services.external_generation.protocols.base import ExternalProtocol, ExternalProtocolProfile
-from invokeai.backend.model_manager.configs.external_api import ExternalModelOption
-
-_UNCATALOGUED_OPTIONS = (
-    ExternalModelOption(
-        key="watermark",
-        type="boolean",
-        default=False,
-        request_field="watermark",
-        label="Watermark",
-        description="Adds the provider's small watermark to the output.",
-    ),
-    ExternalModelOption(
-        key="optimize_prompt",
-        type="boolean",
-        default=False,
-        omit_values=[False],
-        request_field="optimize_prompt_options.optimize_prompt",
-        label="Optimize prompt",
-        description="Lets the provider rewrite the prompt before generating. Turn off to keep the exact wording.",
-    ),
-)
 
 # The batch rule for a model whose profile does not say (`batch` unset), which covers installs without a catalog
 # entry; catalog models state `batch` themselves.
@@ -59,16 +36,11 @@ class SeedreamProtocol(ExternalProtocol):
     protocol_id = "seedream"
     Profile = SeedreamProfile
 
-    uncatalogued_options = _UNCATALOGUED_OPTIONS
-
     def generate(self, request: ExternalGenerationRequest) -> ExternalGenerationResult:
-        api_key = self._api_key()
-        if not api_key:
-            raise ExternalProviderRequestError("Seedream API key is not configured")
+        self._ensure_configured("Seedream")
 
         base_url = self._base_url()
         endpoint = f"{base_url}/api/v3/images/generations"
-        headers = {"Authorization": f"Bearer {api_key}"}
 
         model_id = request.model.provider_model_id
         batch = self._profile(request).batch
@@ -109,7 +81,7 @@ class SeedreamProtocol(ExternalProtocol):
         # The API watermarks by default; a model's own `watermark` option, when declared, has set it above.
         payload.setdefault("watermark", False)
 
-        response = requests.post(endpoint, headers=headers, json=payload, timeout=120)
+        response = self._post(endpoint, json=payload, timeout=120)
 
         if not response.ok:
             if response.status_code == 429:
@@ -165,7 +137,7 @@ class SeedreamProtocol(ExternalProtocol):
                 "Seedream returned %d image(s) with %d partial failure(s): %s",
                 len(generated_images),
                 len(item_errors),
-                item_errors,
+                self._scrub(item_errors),
             )
 
         return ExternalGenerationResult(

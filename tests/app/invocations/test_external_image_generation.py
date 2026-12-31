@@ -1254,58 +1254,6 @@ def _run_over_http(
     return calls, metadata
 
 
-def _uncatalogued_model(provider_id: str) -> ExternalApiModelConfig:
-    return ExternalApiModelConfig(
-        key="custom",
-        name="Custom",
-        provider_id=provider_id,
-        provider_model_id="custom-model",
-        capabilities=ExternalModelCapabilities(modes=["txt2img"]),
-    )
-
-
-def test_a_custom_gemini_model_still_gets_the_options_of_the_provider_node(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls, metadata = _run_over_http(
-        monkeypatch,
-        GeminiImageGenerationInvocation,
-        "gemini",
-        _uncatalogued_model("gemini"),
-        temperature=0.4,
-        thinking_level="high",
-    )
-
-    generation_config = calls[0]["json"]["generationConfig"]
-    assert generation_config["temperature"] == 0.4
-    assert generation_config["thinkingConfig"] == {"thinkingLevel": "HIGH"}
-    assert (metadata["gemini_temperature"], metadata["gemini_thinking_level"]) == (0.4, "high")
-
-
-def test_a_custom_seedream_model_still_gets_the_options_of_the_provider_node(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls, metadata = _run_over_http(
-        monkeypatch,
-        SeedreamImageGenerationInvocation,
-        "seedream",
-        _uncatalogued_model("seedream"),
-        watermark=True,
-        optimize_prompt=True,
-    )
-
-    assert calls[0]["json"]["watermark"] is True
-    assert calls[0]["json"]["optimize_prompt_options"] == {"optimize_prompt": True}
-    assert (metadata["seedream_watermark"], metadata["seedream_optimize_prompt"]) == (True, True)
-
-
-def test_a_custom_openai_model_records_none_of_the_options_it_is_not_sent(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls, metadata = _run_over_http(
-        monkeypatch, OpenAIImageGenerationInvocation, "openai", _uncatalogued_model("openai"), quality="high"
-    )
-
-    assert "quality" not in calls[0]["json"]
-    assert not [key for key in metadata if key.startswith("openai_")]
-
-
 @pytest.mark.parametrize("node", [ExternalImageGenerationInvocation, OpenAIImageGenerationInvocation])
 def test_an_init_image_in_the_default_mode_is_edited(monkeypatch: pytest.MonkeyPatch, node: type) -> None:
     fields: dict[str, Any] = (
@@ -1358,31 +1306,3 @@ def test_an_explicit_img2img_keeps_the_plain_mode_refusal(monkeypatch: pytest.Mo
             mode="img2img",
             init_image=ImageField(image_name="init.png"),
         )
-
-
-@pytest.mark.parametrize(
-    ("provider_id", "values", "sent"),
-    [
-        ("gemini", {"temperature": 0.4, "thinking_level": None}, ("generationConfig", "temperature", 0.4)),
-        ("seedream", {"watermark": True, "optimize_prompt": False}, (None, "watermark", True)),
-    ],
-)
-def test_the_generic_node_sends_the_options_the_api_serves_for_a_custom_model(
-    monkeypatch: pytest.MonkeyPatch, provider_id: str, values: dict[str, Any], sent: tuple[str | None, str, Any]
-) -> None:
-    # The editors build `provider_options` from the options of the API record, which is the overlaid config.
-    served = CATALOG.apply_to_config(_uncatalogued_model(provider_id)).options
-    assert served is not None
-    assert [option.key for option in served] == list(values)
-
-    calls, _ = _run_over_http(
-        monkeypatch,
-        ExternalImageGenerationInvocation,
-        provider_id,
-        _uncatalogued_model(provider_id),
-        provider_options={option.key: values[option.key] for option in served},
-    )
-
-    parent, key, value = sent
-    body = calls[0]["json"] if parent is None else calls[0]["json"][parent]
-    assert body[key] == value

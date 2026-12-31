@@ -11,11 +11,13 @@ from PIL import Image
 from PIL.Image import Image as PILImageType
 
 from invokeai.app.services.external_generation.errors import (
+    ExternalModelDefinitionMissingError,
     ExternalProviderCapabilityError,
     ExternalProviderNotConfiguredError,
     ExternalProviderNotFoundError,
     ExternalProviderRateLimitError,
 )
+from invokeai.app.services.external_generation.external_dismissals import ExternalModelDismissals
 from invokeai.app.services.external_generation.external_generation_base import (
     ExternalGenerationServiceBase,
     ExternalProvider,
@@ -28,11 +30,24 @@ from invokeai.app.services.external_generation.external_generation_common import
     check_input_image_count,
 )
 from invokeai.app.services.external_generation.external_options import resolve_provider_options
-from invokeai.backend.model_manager.configs.external_api import ExternalApiModelConfig, ExternalImageSize
+from invokeai.backend.model_manager.configs.external_api import ExternalImageSize
 
 if TYPE_CHECKING:
-    from invokeai.app.services.external_generation.external_catalog import ExternalCatalog
-    from invokeai.app.services.model_records import ModelRecordServiceBase
+    from invokeai.app.services.external_generation.external_catalog import ExternalCatalog, ExternalCatalogModel
+    from invokeai.backend.model_manager.configs.external_api import ExternalApiModelConfig
+
+
+_DEFINITION_DOCS = (
+    "https://invoke.ai/users-guide/models/external-models/introduction/#models-that-lose-their-definition"
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Definitions:
+    """The catalog and the providers built from it. Replaced as one, so a request never sees one without the other."""
+
+    catalog: ExternalCatalog
+    providers: dict[str, ExternalProvider]
 
 
 class ExternalGenerationService(ExternalGenerationServiceBase):
@@ -40,40 +55,46 @@ class ExternalGenerationService(ExternalGenerationServiceBase):
         self,
         providers: dict[str, ExternalProvider],
         logger: Logger,
-        record_store: ModelRecordServiceBase | None = None,
         *,
         catalog: ExternalCatalog,
+        dismissals: ExternalModelDismissals | None = None,
     ) -> None:
-        self._providers = providers
+        self._definitions = _Definitions(catalog, providers)
         self._logger = logger
-        self._record_store = record_store
-        self._catalog = catalog
+        self._dismissals = dismissals or ExternalModelDismissals()
 
     @property
     def catalog(self) -> ExternalCatalog:
-        return self._catalog
+        return self._definitions.catalog
+
+    @property
+    def dismissals(self) -> ExternalModelDismissals:
+        return self._dismissals
+
+    def reload(self, catalog: ExternalCatalog, providers: dict[str, ExternalProvider]) -> None:
+        self._definitions = _Definitions(catalog, providers)
 
     def check_input_images(self, model: ExternalApiModelConfig, count: int) -> None:
         # A stored record may predate the limit, so the catalog's capabilities decide.
-        check_input_image_count(self._catalog.apply_to_config(model), count)
+        check_input_image_count(self._definitions.catalog.apply_to_config(model), count)
 
     def generate(self, request: ExternalGenerationRequest) -> ExternalGenerationResult:
-        self._raise_if_locked(request)
-        provider = self._providers.get(request.model.provider_id)
+        definitions = self._definitions
+        catalog_model = self._require_definition(definitions.catalog, request)
+        provider = definitions.providers.get(request.model.provider_id)
         if provider is None:
             raise ExternalProviderNotFoundError(f"No external provider registered for '{request.model.provider_id}'")
 
         if not provider.is_configured():
             raise ExternalProviderNotConfiguredError(f"Provider '{request.model.provider_id}' is missing credentials")
 
-        request = self._refresh_model_capabilities(request)
+        request = dataclasses.replace(request, model=definitions.catalog.apply_to_config(request.model))
         resize_to_original_inpaint_size = _get_resize_target_for_inpaint(request)
         request = self._bucket_request(request)
         request = self._drop_unsupported_capabilities(request)
 
         self._validate_request(request)
-        catalog_model = self._catalog.get_model(request.model.provider_id, request.model.provider_model_id)
-        declared_options = catalog_model.options if catalog_model is not None else provider.uncatalogued_options
+        declared_options = catalog_model.options
         effective_options = resolve_provider_options(
             declared_options,
             request.provider_options,
@@ -84,7 +105,7 @@ class ExternalGenerationService(ExternalGenerationServiceBase):
         declared_keys = {option.key for option in declared_options}
         ignored = tuple(key for key in request.provider_options or {} if key not in declared_keys)
         request = dataclasses.replace(request, provider_options=effective_options, declared_options=declared_options)
-        if catalog_model is not None and catalog_model.profile is not None:
+        if catalog_model.profile is not None:
             request = dataclasses.replace(request, protocol_profile=catalog_model.profile)
         result = self._generate_with_retry(provider, request)
 
@@ -118,7 +139,7 @@ class ExternalGenerationService(ExternalGenerationServiceBase):
         raise ExternalProviderRateLimitError("Rate limit exceeded after all retries")
 
     def get_provider_statuses(self) -> dict[str, ExternalProviderStatus]:
-        return {provider_id: provider.get_status() for provider_id, provider in self._providers.items()}
+        return {provider_id: provider.get_status() for provider_id, provider in self._definitions.providers.items()}
 
     def _validate_request(self, request: ExternalGenerationRequest) -> None:
         capabilities = request.model.capabilities
@@ -227,38 +248,41 @@ class ExternalGenerationService(ExternalGenerationServiceBase):
             return dataclasses.replace(request, **updates)
         return request
 
-    def _raise_if_locked(self, request: ExternalGenerationRequest) -> None:
-        required = self._catalog.locked_version(request.model.provider_id, request.model.provider_model_id)
+    def _require_definition(self, catalog: ExternalCatalog, request: ExternalGenerationRequest) -> ExternalCatalogModel:
+        """The catalog entry that defines the requested model. A model whose entry needs a newer Invoke, or that no
+        entry defines, cannot generate: nothing is sent to a provider for it, and the stored capabilities are never a
+        fallback."""
+        model = request.model
+        required = catalog.locked_version(model.provider_id, model.provider_model_id)
         if required is not None:
-            raise ExternalProviderCapabilityError(f"{request.model.name} requires Invoke {required} or newer")
-
-    def _refresh_model_capabilities(self, request: ExternalGenerationRequest) -> ExternalGenerationRequest:
-        if self._record_store is None:
-            return request
-
-        try:
-            record = self._record_store.get_model(request.model.key)
-        except Exception:
-            record = None
-
-        if not isinstance(record, ExternalApiModelConfig):
-            return request
-
-        if record.key != request.model.key:
-            return request
-
-        if record.provider_id != request.model.provider_id:
-            return request
-
-        if record.provider_model_id != request.model.provider_model_id:
-            return request
-
-        record = self._catalog.apply_to_config(record)
-
-        if record == request.model:
-            return request
-
-        return dataclasses.replace(request, model=record)
+            raise ExternalProviderCapabilityError(f"{model.name} requires Invoke {required} or newer")
+        entry = catalog.get_model(model.provider_id, model.provider_model_id)
+        if entry is None:
+            error = catalog.error_for(model.provider_id, model.provider_model_id)
+            if error is not None:
+                advice = (
+                    f" ({error}). Fix that file in the external_models folder of the Invoke root and restart Invoke."
+                )
+            else:
+                if model.provider_id not in catalog.providers:
+                    # An entry for the model alone would fail with "unknown provider".
+                    advice = (
+                        f", because its provider '{model.provider_id}' is not in the catalog. Restore that provider's "
+                        "file (Model Manager, API Keys), or put your own provider file back into the external_models "
+                        "folder of the Invoke root and restart Invoke."
+                    )
+                else:
+                    advice = (
+                        f", so it cannot generate. Add an entry with provider_model_id '{model.provider_model_id}' for "
+                        f"provider '{model.provider_id}' to a JSON file of your own in the external_models folder of "
+                        "the Invoke root, copying the nearest entry of the provider's official file, then restart "
+                        f"Invoke. See {_DEFINITION_DOCS}"
+                    )
+                advice += " If you already added a file, the Model Manager (API Keys) and the log say what could not be loaded."
+            raise ExternalModelDefinitionMissingError(
+                f"{model.name} has no definition in the external model catalog{advice}"
+            )
+        return entry
 
     def _bucket_request(self, request: ExternalGenerationRequest) -> ExternalGenerationRequest:
         capabilities = request.model.capabilities

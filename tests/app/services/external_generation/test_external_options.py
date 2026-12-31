@@ -11,6 +11,7 @@ from PIL import Image
 from pydantic import ValidationError
 
 from invokeai.app.services.config.config_default import InvokeAIAppConfig
+from invokeai.app.services.config.external_api_keys import ExternalProviderCredentials
 from invokeai.app.services.external_generation.errors import (
     ExternalProviderCapabilityError,
     ExternalProviderRequestError,
@@ -29,8 +30,6 @@ from invokeai.app.services.external_generation.external_options import (
     write_request_options,
 )
 from invokeai.app.services.external_generation.image_utils import encode_image_base64
-from invokeai.app.services.model_records.model_records_sql import ModelRecordServiceSQL
-from invokeai.app.services.shared.database.database import Database
 from invokeai.backend.model_manager.configs.external_api import (
     ExternalApiModelConfig,
     ExternalModelCapabilities,
@@ -749,10 +748,13 @@ def test_max_total_images_counts_inputs_and_outputs_for_any_protocol(tmp_path: P
 
 
 def _limited_service(
-    provider: _FakeProvider, **limits: Any
+    provider: _FakeProvider, directory: Path, **limits: Any
 ) -> tuple[ExternalGenerationService, ExternalApiModelConfig]:
     capabilities = {"modes": ["txt2img", "img2img"], "supports_reference_images": True, **limits}
-    service = ExternalGenerationService({"atlascloud": provider}, LOGGER, catalog=CATALOG)
+    _write_catalog(directory, [_model("limited", capabilities=capabilities)])
+    service = ExternalGenerationService(
+        {"atlascloud": provider}, LOGGER, catalog=ExternalCatalog.load(directory, LOGGER, "7.1.0")
+    )
     model = ExternalApiModelConfig(
         key="m",
         name="Limited",
@@ -774,10 +776,10 @@ def _limited_service(
     ],
 )
 def test_output_size_limits_refuse_before_the_provider_is_called(
-    limits: dict[str, Any], size: tuple[int, int], message: str | None
+    tmp_path: Path, limits: dict[str, Any], size: tuple[int, int], message: str | None
 ) -> None:
     provider = _FakeProvider()
-    service, model = _limited_service(provider, **limits)
+    service, model = _limited_service(provider, tmp_path, **limits)
     request = _request("openai", "gpt-image-1", {}, model=model, width=size[0], height=size[1])
 
     if message is None:
@@ -791,10 +793,10 @@ def test_output_size_limits_refuse_before_the_provider_is_called(
 
 @pytest.mark.parametrize(("references", "init", "accepted"), [(3, False, True), (2, True, True), (3, True, False)])
 def test_max_input_images_counts_the_init_image_with_the_references(
-    references: int, init: bool, accepted: bool
+    tmp_path: Path, references: int, init: bool, accepted: bool
 ) -> None:
     provider = _FakeProvider()
-    service, model = _limited_service(provider, max_input_images=3)
+    service, model = _limited_service(provider, tmp_path, max_input_images=3)
     image = Image.new("RGB", (8, 8))
     request = _request(
         "openai",
@@ -832,7 +834,7 @@ def test_the_node_check_counts_inputs_against_the_catalog_limit_not_the_stored_r
 
 
 def test_a_stored_record_without_the_size_limits_is_refused_by_the_catalog_limits(
-    mock_sqlite_database: Database, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A MiniMax record stored before the limits existed follows the catalog through the service's overlay."""
     stored = ExternalApiModelConfig(
@@ -842,13 +844,9 @@ def test_a_stored_record_without_the_size_limits_is_refused_by_the_catalog_limit
         provider_model_id="MiniMax-H3-Image",
         capabilities=ExternalModelCapabilities(modes=["txt2img", "img2img"], supports_reference_images=True),
     )
-    store = ModelRecordServiceSQL(mock_sqlite_database, LOGGER)
-    store.add_model(stored)
     calls = _post(monkeypatch, {"data": [{"b64_json": _png()}]})
-    config = InvokeAIAppConfig(external_minimax_api_key="key")
-    service = ExternalGenerationService(
-        {"minimax": build_provider("minimax", config, LOGGER)}, LOGGER, record_store=store, catalog=CATALOG
-    )
+    config = InvokeAIAppConfig(external_providers={"minimax": ExternalProviderCredentials(api_key="key")})
+    service = ExternalGenerationService({"minimax": build_provider("minimax", config, LOGGER)}, LOGGER, catalog=CATALOG)
     request = _request("minimax", "MiniMax-H3-Image", {}, model=stored, width=512, height=512)
 
     with pytest.raises(ExternalProviderCapabilityError, match="requires an image area of at least 655,360 pixels"):
@@ -857,7 +855,7 @@ def test_a_stored_record_without_the_size_limits_is_refused_by_the_catalog_limit
 
 
 def test_a_stored_record_without_options_still_gets_the_catalog_options_and_the_total_limit_and_keeps_the_flags(
-    mock_sqlite_database: Database, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A record stored by an older Invoke has neither `options` nor `max_total_images`, so the service replaces it
     with the catalog overlay; the request's other fields (here `ignore_unknown_options`) must survive that."""
@@ -868,12 +866,10 @@ def test_a_stored_record_without_options_still_gets_the_catalog_options_and_the_
         provider_model_id="seedream-5-0-260128",
         capabilities=ExternalModelCapabilities(modes=["txt2img", "img2img"], max_images_per_request=15),
     )
-    store = ModelRecordServiceSQL(mock_sqlite_database, LOGGER)
-    store.add_model(stored)
     calls = _post(monkeypatch, {"data": [{"b64_json": _png()}]})
     config = InvokeAIAppConfig(external_seedream_api_key="key")
     service = ExternalGenerationService(
-        {"seedream": build_provider("seedream", config, LOGGER)}, LOGGER, record_store=store, catalog=CATALOG
+        {"seedream": build_provider("seedream", config, LOGGER)}, LOGGER, catalog=CATALOG
     )
     request = _request(
         "seedream",

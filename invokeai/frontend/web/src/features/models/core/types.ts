@@ -269,6 +269,14 @@ export interface ModelConfig {
   capabilities?: ExternalModelCapabilities | null;
   /** Catalog-declared request options. Null or absent when the model has no catalog definition: they are unknown. */
   options?: ExternalModelOption[] | null;
+  /** No catalog entry defines this model: it is locked and cannot generate. */
+  definition_missing?: boolean;
+  /** Why the entry failed to load, when it did. */
+  definition_error?: string | null;
+  /** The catalog file whose definition replaces the official one. */
+  overridden_by?: string | null;
+  /** The Invoke version the model's entry needs when this Invoke is older: the model is locked. */
+  locked_version?: string | null;
   [key: string]: unknown;
 }
 

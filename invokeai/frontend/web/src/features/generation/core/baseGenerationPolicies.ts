@@ -15,7 +15,12 @@ import {
   SUPPORTED_GENERATE_BASES,
   type SupportedGenerateBase,
 } from '@features/generation/core/supportedBases';
-import { getArchitectureFeatures, hasArchitectureCapabilities, isFluxFillModel } from '@features/models/architectures';
+import {
+  getArchitectureFeatures,
+  hasArchitectureCapabilities,
+  isFluxFillModel,
+  isLockedExternalModel,
+} from '@features/models/architectures';
 import { areJsonValuesStructurallyEqual } from '@platform/core/json';
 import { SEED_MAX } from '@platform/core/seed';
 
@@ -533,12 +538,14 @@ export const isSupportedGenerateModel = <T extends { base: string; type: string 
 const needsReferenceFrame = (model: ModelConfig): boolean => model.base === 'wan' && model.variant === 'i2v_a14b';
 
 /**
- * Unconditional Ideogram branches stay resolvable but unselectable; Wan's other expert can span the schedule. A
- * components-only MiniMax-H3-Image folder has no transformer, so it serves as a component source alone.
+ * Unconditional Ideogram branches and locked hosted models (no definition, or a newer Invoke needed) stay resolvable
+ * but unselectable; Wan's other expert can span the schedule. A components-only MiniMax-H3-Image folder has no
+ * transformer, so it serves as a component source alone.
  */
 export const isGenerateModelSelectable = <T extends ModelConfig>(model: T): model is T & GenerateModelConfig =>
   isSupportedGenerateModel(model) &&
   !isIdeogram4UnconditionalBranch(model) &&
+  !isLockedExternalModel(model) &&
   !(model.base === 'minimax-h3-image' && isComponentsOnlyMain(model));
 
 /**

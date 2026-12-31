@@ -3,8 +3,10 @@
   "provider": {
     "id": "minimax",
     "name": "MiniMax",
+    "description": "Image generation with MiniMax H3-Image.",
     "protocol": "minimax_images",
-    "base_url": "https://api.minimax.io"
+    "base_url": "https://api.minimax.io",
+    "auth": "bearer"
   },
   "models": [
     {

@@ -192,13 +192,17 @@ def _validate_new_weight_storage(record: AnyModelConfig, previous: tuple[str, tu
 def _stored_json(config: AnyModelConfig) -> str:
     """The JSON a record is stored as. Empty roles are left out: a config with `extra="forbid"` would make an older
     build, which has no `roles` field, drop the record. The response-only `weight_storage_options` is never stored.
-    An external model's `options` are an API overlay from the catalog and are never stored, nor are the
-    `capabilities` limits the catalog adds over time: both come from the catalog at runtime."""
+    An external model's `options`, its definition status (`definition_missing`, `definition_error`, `overridden_by`,
+    `locked_version`) and the `capabilities` limits the catalog adds over time are an API overlay from the catalog
+    and are never stored: they come from the catalog at runtime."""
     exclude: dict[str, object] = {"weight_storage_options": True}
     if not config.roles:
         exclude["roles"] = True
     if isinstance(config, ExternalApiModelConfig):
         exclude["options"] = True
+        exclude.update(
+            dict.fromkeys(("definition_missing", "definition_error", "overridden_by", "locked_version"), True)
+        )
         exclude["capabilities"] = dict.fromkeys(EXTERNAL_CATALOG_ONLY_CAPABILITIES, True)
     return config.model_dump_json(exclude=exclude)
 

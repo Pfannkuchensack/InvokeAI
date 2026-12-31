@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import requests
-
 from invokeai.app.services.external_generation.errors import (
     ExternalProviderRateLimitError,
     ExternalProviderRequestError,
@@ -14,48 +12,19 @@ from invokeai.app.services.external_generation.external_generation_common import
 from invokeai.app.services.external_generation.external_options import write_request_options
 from invokeai.app.services.external_generation.image_utils import decode_image_base64, encode_image_base64
 from invokeai.app.services.external_generation.protocols.base import ExternalProtocol
-from invokeai.backend.model_manager.configs.external_api import ExternalModelOption
-
-_UNCATALOGUED_OPTIONS = (
-    ExternalModelOption(
-        key="temperature",
-        type="number",
-        min=0,
-        max=2,
-        step=0.05,
-        nullable=True,
-        request_field="generationConfig.temperature",
-        label="Temperature",
-        description="Sampling temperature from 0 to 2; the provider default is 1.",
-    ),
-    ExternalModelOption(
-        key="thinking_level",
-        type="enum",
-        values=["minimal", "high"],
-        nullable=True,
-        request_field="generationConfig.thinkingConfig.thinkingLevel",
-        request_values={"minimal": "MINIMAL", "high": "HIGH"},
-        label="Thinking level",
-        description="How much the model reasons about the prompt before rendering.",
-        value_labels={"minimal": "Minimal", "high": "High"},
-    ),
-)
 
 
 class GeminiGenerateContentProtocol(ExternalProtocol):
     protocol_id = "gemini_generate_content"
+    default_auth = "header:x-goog-api-key"
     _SYSTEM_INSTRUCTION = (
         "You are an image generation model. Always respond with an image based on the user's prompt. "
         "Do not return text-only responses. If the user input is not an edit instruction, "
         "interpret it as a request to create a new image."
     )
 
-    uncatalogued_options = _UNCATALOGUED_OPTIONS
-
     def generate(self, request: ExternalGenerationRequest) -> ExternalGenerationResult:
-        api_key = self._api_key()
-        if not api_key:
-            raise ExternalProviderRequestError("Gemini API key is not configured")
+        self._ensure_configured("Gemini")
 
         base_url = self._base_url()
         if not base_url.endswith("/v1") and not base_url.endswith("/v1beta"):
@@ -122,12 +91,7 @@ class GeminiGenerateContentProtocol(ExternalProtocol):
         }
         write_request_options(payload, request.declared_options, request.provider_options)
 
-        response = requests.post(
-            endpoint,
-            params={"key": api_key},
-            json=payload,
-            timeout=120,
-        )
+        response = self._post(endpoint, json=payload, timeout=120)
 
         if not response.ok:
             if response.status_code == 429:
@@ -178,7 +142,7 @@ class GeminiGenerateContentProtocol(ExternalProtocol):
                     text_parts.append(text)
 
         if not images:
-            self._logger.error("Gemini response contained no images: %s", data)
+            self._logger.error("Gemini response contained no images: %s", self._scrub(data))
             detail = ""
             if finish_messages:
                 combined = " ".join(message.strip() for message in finish_messages if message.strip())

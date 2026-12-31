@@ -12,10 +12,12 @@ from invokeai.app.invocations.external_image_generation import MiniMaxImageGener
 from invokeai.app.invocations.fields import ImageField
 from invokeai.app.invocations.model import ModelIdentifierField
 from invokeai.app.services.config.config_default import InvokeAIAppConfig
+from invokeai.app.services.config.external_api_keys import ExternalProviderCredentials
 from invokeai.app.services.external_generation.errors import (
     ExternalProviderCapabilityError,
     ExternalProviderRequestError,
 )
+from invokeai.app.services.external_generation.external_catalog import ExternalCatalog
 from invokeai.app.services.external_generation.external_generation_common import (
     ExternalGenerationRequest,
     ExternalReferenceImage,
@@ -24,7 +26,7 @@ from invokeai.app.services.external_generation.external_generation_default impor
 from invokeai.app.services.external_generation.image_utils import decode_image_base64, encode_image_base64
 from invokeai.app.services.shared.graph import Graph, GraphExecutionState
 from invokeai.backend.model_manager.configs.external_api import ExternalApiModelConfig
-from tests.fixtures.external_catalog import CATALOG, build_provider, catalog_starter
+from tests.fixtures.external_catalog import CATALOG, build_provider, catalog_for, catalog_starter
 
 REFERENCE = ExternalReferenceImage(Image.new("RGB", (128, 128)))
 
@@ -63,10 +65,12 @@ def generation_request(model: ExternalApiModelConfig) -> ExternalGenerationReque
     )
 
 
-def _service(base_url: str | None = None) -> ExternalGenerationService:
-    config = InvokeAIAppConfig(external_minimax_api_key="test-key", external_minimax_base_url=base_url)
+def _service(base_url: str | None = None, catalog: ExternalCatalog = CATALOG) -> ExternalGenerationService:
+    config = InvokeAIAppConfig(
+        external_providers={"minimax": ExternalProviderCredentials(api_key="test-key", base_url=base_url)}
+    )
     logger = logging.getLogger(__name__)
-    return ExternalGenerationService({"minimax": build_provider("minimax", config, logger)}, logger, catalog=CATALOG)
+    return ExternalGenerationService({"minimax": build_provider("minimax", config, logger)}, logger, catalog=catalog)
 
 
 def _response(payload: object, status_code: int = 200) -> requests.Response:
@@ -227,12 +231,16 @@ def test_invocation_rejects_too_many_inputs_before_loading_images(
 def test_edits_keep_the_credentials_selected_before_encoding(
     monkeypatch: pytest.MonkeyPatch, generation_request: ExternalGenerationRequest
 ) -> None:
-    config = InvokeAIAppConfig(external_minimax_api_key="old-key", external_minimax_base_url="https://old.test/")
+    config = InvokeAIAppConfig(
+        external_providers={"minimax": ExternalProviderCredentials(api_key="old-key", base_url="https://old.test/")}
+    )
     provider = build_provider("minimax", config, logging.getLogger(__name__))
     encode_inputs = provider._encode_inputs
 
     def update_credentials_during_encoding(inputs: list[Image.Image]) -> list[dict[str, str]]:
-        config.update_config({"external_minimax_api_key": "new-key", "external_minimax_base_url": "https://new.test/"})
+        config.external_providers = {
+            "minimax": ExternalProviderCredentials(api_key="new-key", base_url="https://new.test/")
+        }
         return encode_inputs(inputs)
 
     monkeypatch.setattr(provider, "_encode_inputs", update_credentials_during_encoding)
@@ -350,7 +358,9 @@ def test_custom_edit_model_still_requires_an_input(
     monkeypatch.setattr(requests, "post", post)
 
     with pytest.raises(ExternalProviderCapabilityError, match="MiniMax image edits require an input image"):
-        _service().generate(replace(generation_request, model=custom_model, mode="img2img"))
+        _service(catalog=catalog_for(custom_model)).generate(
+            replace(generation_request, model=custom_model, mode="img2img")
+        )
 
     post.assert_not_called()
 
