@@ -37,8 +37,7 @@ from tests.fixtures.external_catalog import CATALOG
 
 
 @pytest.fixture(autouse=True, scope="module")
-def client(invokeai_root_dir: Path) -> TestClient:
-    os.environ["INVOKEAI_ROOT"] = invokeai_root_dir.as_posix()
+def client() -> TestClient:
     return TestClient(app)
 
 
