@@ -66639,9 +66639,9 @@ export interface operations {
     };
     get_hugging_face_models: {
         parameters: {
-            query?: {
+            query: {
                 /** @description Hugging face repo to search for models */
-                hugging_face_repo?: string;
+                hugging_face_repo: string;
             };
             header?: never;
             path?: never;
@@ -66673,6 +66673,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+            /** @description Hugging Face could not be reached right now; try again later */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -66991,6 +66998,13 @@ export interface operations {
                     "application/json": components["schemas"]["ModelInstallJob"];
                 };
             };
+            /** @description The source is not a valid model source, or Hugging Face has no such repository or revision */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description There is already a model corresponding to this path or repo_id */
             409: {
                 headers: {
@@ -67016,6 +67030,13 @@ export interface operations {
             };
             /** @description The model appeared to import successfully, but could not be found in the model manager */
             424: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The model source's metadata could not be fetched right now; try again later */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -67196,6 +67217,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+            /** @description Hugging Face could not be reached right now; try again later */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
