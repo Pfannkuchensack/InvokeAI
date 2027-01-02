@@ -5,7 +5,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from fastapi import FastAPI, HTTPException, Response
@@ -22,11 +22,11 @@ from invokeai.app.api.auth_dependencies import (
 )
 from invokeai.app.api.dependencies import ApiDependencies
 from invokeai.app.api.extract_metadata import ExtractedMetadata
+from invokeai.app.api.request_capacity import RequestCapacity
 from invokeai.app.api.routers import videos
 from invokeai.app.api.routers.auth import _run_api_key_management
 from invokeai.app.api.sockets import SocketIO
 from invokeai.app.api_app import (
-    RequestBodyLimitASGIMiddleware,
     VideoUploadLimitASGIMiddleware,
     _identify_video_upload_user_async,
     app,
@@ -300,8 +300,8 @@ def test_ambiguous_credentials_never_authenticate_or_refresh(
     middleware = _upload_middleware()
     response = TestClient(middleware).post("/api/v1/videos/upload", headers=headers, content=b"x")
     assert response.status_code == 401
-    assert middleware._active == 0
-    assert middleware._active_by_user == {}
+    assert middleware.capacity._active == 0
+    assert middleware.capacity._active_by_user == {}
 
 
 @pytest.mark.parametrize(
@@ -353,7 +353,7 @@ def test_api_key_database_failure_is_unavailable_not_a_jwt_fallback(
     assert upload.json()["detail"] == detail
     assert upload.headers.get("Retry-After") == retry_after
     assert upload.headers.get("connection") == "close"
-    assert middleware._active == 0 and middleware._active_by_user == {}
+    assert middleware.capacity._active == 0 and middleware.capacity._active_by_user == {}
     assert "Authentication database" in caplog.text
     for secret in (key, digest):
         assert secret not in response.text
@@ -466,13 +466,13 @@ def test_upload_keys_and_jwts_share_account_capacity(
     for token in (jwt, key, second):
         assert client.post(path, headers=_headers(token), content=b"x").status_code == 204
         assert client.post(path, headers=_headers(token), content=b"x" * 17).status_code == 413
-    middleware._active = 1
-    middleware._active_by_user[account.user_id] = 1
+    middleware.capacity._active = 1
+    middleware.capacity._active_by_user[account.user_id] = 1
     for token in (jwt, key, second):
         assert client.post(path, headers=_headers(token), content=b"x").status_code == 429
     assert client.post(path, headers=_headers(other_key), content=b"x").status_code == 204
-    assert middleware._active == 1
-    assert middleware._active_by_user == {account.user_id: 1}
+    assert middleware.capacity._active == 1
+    assert middleware.capacity._active_by_user == {account.user_id: 1}
 
 
 @pytest.mark.parametrize("state", ["revoked", "disabled", "unknown", "ambiguous", "unavailable", "permanent-failure"])
@@ -517,8 +517,8 @@ def test_upload_gate_fails_closed_before_capacity_or_body_processing(
     assert received == 0
     assert response.headers.get("connection") == "close"
     assert created.secret not in response.text
-    assert middleware._active == 0
-    assert middleware._active_by_user == {}
+    assert middleware.capacity._active == 0
+    assert middleware.capacity._active_by_user == {}
 
 
 @pytest.mark.parametrize("header_format", ["Bearer {}", "bearer {}", "BEARER {}", "bEaReR {}", "Bearer  {}"])
@@ -728,7 +728,7 @@ def upload_storage(
     services.fonts = font_service
     # Keep real multipart parsing, gallery records, authorization and disk storage.
     # No actual codec or FFmpeg process is needed to prove who owns the uploaded file.
-    monkeypatch.setattr(videos, "_is_mp4_file", lambda path: True)
+    monkeypatch.setattr(videos, "_is_mp4_file", lambda path, *, direct: True)
     monkeypatch.setattr(videos, "probe_media_streams", lambda path: MediaProbe(video_codec="h264", audio_codec=None))
     monkeypatch.setattr(videos, "probe_video_with_codec", lambda path: (48, 32, 1.0, 8.0, "h264"))
     monkeypatch.setattr(
@@ -774,21 +774,23 @@ def test_production_upload_routes_reauthenticate_after_admission(
     services.api_keys.set_permission(admin.user_id, other.user_id, True, actor_token_epoch=admin.token_epoch)
     other_key = services.api_keys.create(other.user_id, "Other account", 1, actor_token_epoch=other.token_epoch)
     client = TestClient(app)
-    claims: list[RequestBodyLimitASGIMiddleware] = []
-    original_claim = RequestBodyLimitASGIMiddleware._claim_capacity
+    claims: list[RequestCapacity] = []
+    original_claim = RequestCapacity.claim
     revoke_on_claim = False
 
-    def claim(middleware: RequestBodyLimitASGIMiddleware, per_user_key: str | None) -> None:
-        assert per_user_key == account.user_id
-        original_claim(middleware, per_user_key)
-        claims.append(middleware)
-        assert middleware._active_by_user[account.user_id] == 1
+    def claim(capacity: RequestCapacity, user_id: str | None) -> Literal["global", "user"] | None:
+        assert user_id == account.user_id
+        refused = original_claim(capacity, user_id)
+        assert refused is None
+        claims.append(capacity)
+        assert capacity._active_by_user[account.user_id] == 1
         if revoke_on_claim:
             assert services.api_keys.revoke(
                 account.user_id, account.user_id, revoked.metadata.key_id, actor_token_epoch=account.token_epoch
             )
+        return refused
 
-    monkeypatch.setattr(RequestBodyLimitASGIMiddleware, "_claim_capacity", claim)
+    monkeypatch.setattr(RequestCapacity, "claim", claim)
 
     def upload(token: str):
         if kind == "video":
@@ -811,8 +813,8 @@ def test_production_upload_routes_reauthenticate_after_admission(
     assert accepted.status_code == (200 if kind == "font" else 201), accepted.text
     assert "X-Refreshed-Token" not in accepted.headers
     assert len(claims) == 1
-    middleware = claims[0]
-    assert middleware._active == 0 and middleware._active_by_user == {}
+    capacity = claims[0]
+    assert capacity._active == 0 and capacity._active_by_user == {}
     payload = accepted.json()
     jwt = _session_token(account)
     if kind == "video":
@@ -847,8 +849,8 @@ def test_production_upload_routes_reauthenticate_after_admission(
     rejected = upload(revoked.secret)
     assert rejected.status_code == 401, rejected.text
     assert "X-Refreshed-Token" not in rejected.headers
-    assert claims == [middleware, middleware]
-    assert middleware._active == 0 and middleware._active_by_user == {}
+    assert claims == [capacity, capacity]
+    assert capacity._active == 0 and capacity._active_by_user == {}
     assert persisted() == before
     assert client.get("/api/v1/auth/me", headers=_headers(revoked.secret)).status_code == 401
     assert client.get(path, headers=_headers(key.secret)).status_code == 200

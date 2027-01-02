@@ -106,6 +106,7 @@ beforeEach(() => {
     hasSingleUserWork: false,
     multiuserEnabled: true,
     phase: 'ready',
+    rememberMeDays: 7,
     sessionExpired: false,
     setupRequired: false,
     strictPasswordChecking: false,

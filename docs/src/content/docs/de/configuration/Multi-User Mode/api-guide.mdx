@@ -61,7 +61,7 @@ response.raise_for_status()
 models = response.json()
 ```
 
-API-Schlüssel verwenden die aktuelle Rolle und die Ressourcenberechtigungen des Kontos, auch für das Lesen von Modellen, Generierung, Warteschlangenoperationen, Boards und authentifizierte Medienanfragen. Sie können keine JWT-Sitzungen erstellen oder erneuern, keine Medien-Cookies setzen, keine Socket.IO-Verbindungen authentifizieren und keine Endpunkte aufrufen, die eine Sitzung erfordern, etwa die Konto- und API-Schlüssel-Verwaltung. Auch Administratorschlüssel umgehen diese Einschränkungen nicht. Explizite API-Schlüssel werden im Einzelbenutzermodus abgelehnt. Bestehende JWT-Clients funktionieren weiterhin; die folgenden Anmelde-, Erneuerungs- und Abmeldebeispiele gelten nur für JWT-Sitzungen.
+API-Schlüssel verwenden die aktuelle Rolle und die Ressourcenberechtigungen des Kontos, auch für das Lesen von Modellen, Generierung, Warteschlangenoperationen, Boards und authentifizierte Medienanfragen. Sie können keine JWT-Sitzungen erstellen oder erneuern, keine Medien-Cookies setzen, keine Socket.IO- oder MCP-Verbindungen authentifizieren und keine Endpunkte aufrufen, die eine Sitzung erfordern, etwa die Konto- und API-Schlüssel-Verwaltung. Auch Administratorschlüssel umgehen diese Einschränkungen nicht. Explizite API-Schlüssel werden im Einzelbenutzermodus abgelehnt. Bestehende JWT-Clients funktionieren weiterhin; die folgenden Anmelde-, Erneuerungs- und Abmeldebeispiele gelten nur für JWT-Sitzungen.
 
 Schlüssel haben einen festen Ablaufzeitpunkt (1 Tag bis zum konfigurierten Maximum; Standard 90, einstellbar bis 365), keine gleitende Sitzungsdauer. Ein widerrufener, abgelaufener, ungültig gewordener oder anderweitig nicht autorisierter Schlüssel erhält bei authentifizierten Anfragen `401`. Prüfen Sie Konfiguration, Berechtigung und Schlüsselstatus; ersetzen Sie einen inaktiven Schlüssel in einer angemeldeten Sitzung, statt eine Anmeldung mit dem Schlüssel zu wiederholen. Ein gültiger Schlüssel ohne ausreichende Ressourcenrechte kann `403` erhalten. Speichern Sie Schlüssel wie Passwörter, verwenden Sie HTTPS außerhalb von localhost und schreiben Sie sie nie in URLs, Protokolle oder öffentlich zugänglichen Client-Code.
 
@@ -141,7 +141,7 @@ Content-Type: application/json
 Tokens haben eine begrenzte Lebensdauer:
 
 - **Standard**: 24 Stunden (86400 Sekunden)
-- **Remember Me**: 7 Tage (604800 Sekunden)
+- **Remember Me**: 30 Tage (2592000 Sekunden) standardmäßig, einstellbar mit `remember_me_token_days`
 
 **Umgang mit dem Ablauf:**
 
@@ -672,6 +672,7 @@ Tritt auf, wenn:
   "setup_required": true,
   "multiuser_enabled": true,
   "strict_password_checking": true,
+  "remember_me_days": 30,
   "admin_email": null,
   "has_single_user_work": true
 }
@@ -683,6 +684,7 @@ Tritt auf, wenn:
   "setup_required": false,
   "multiuser_enabled": true,
   "strict_password_checking": true,
+  "remember_me_days": 30,
   "admin_email": null,
   "has_single_user_work": false
 }

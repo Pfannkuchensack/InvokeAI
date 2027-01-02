@@ -61,7 +61,7 @@ response.raise_for_status()
 models = response.json()
 ```
 
-API keys अकाउंट की मौजूदा role और resource permissions इस्तेमाल करती हैं, जिनमें models पढ़ना, generation, queue operations, boards और authenticated media requests शामिल हैं। इनसे JWT sessions बनाए या renew नहीं किए जा सकते, media cookies सेट नहीं की जा सकतीं, Socket.IO connections authenticate नहीं किए जा सकते और account तथा API-key management जैसे session-only endpoints नहीं बुलाए जा सकते। Administrator keys भी इन पाबंदियों को पार नहीं कर सकतीं। Single-user mode में स्पष्ट रूप से भेजी गई API-key credentials reject होती हैं। मौजूदा JWT clients काम करते रहते हैं; नीचे के login, refresh और logout उदाहरण सिर्फ़ JWT sessions के लिए हैं।
+API keys अकाउंट की मौजूदा role और resource permissions इस्तेमाल करती हैं, जिनमें models पढ़ना, generation, queue operations, boards और authenticated media requests शामिल हैं। इनसे JWT sessions बनाए या renew नहीं किए जा सकते, media cookies सेट नहीं की जा सकतीं, Socket.IO या MCP connections authenticate नहीं किए जा सकते और account तथा API-key management जैसे session-only endpoints नहीं बुलाए जा सकते। Administrator keys भी इन पाबंदियों को पार नहीं कर सकतीं। Single-user mode में स्पष्ट रूप से भेजी गई API-key credentials reject होती हैं। मौजूदा JWT clients काम करते रहते हैं; नीचे के login, refresh और logout उदाहरण सिर्फ़ JWT sessions के लिए हैं।
 
 Keys की expiry निश्चित होती है (1 दिन से तय अधिकतम सीमा तक; default 90, अधिकतम 365 तक सेट कर सकते हैं), session की तरह आगे नहीं बढ़ती। Revoked, expired, invalidated या किसी अन्य वजह से unauthorized key पर authenticated requests को `401` मिलता है। Configuration, permission और key का status जाँचें; key से login दोहराने के बजाय signed-in session से inactive key बदलें। पर्याप्त resource privileges न होने पर valid key को `403` मिल सकता है। Keys को passwords की तरह सुरक्षित रखें, localhost के बाहर HTTPS इस्तेमाल करें और उन्हें URL, logs या सार्वजनिक client-side code में कभी न डालें।
 
@@ -141,7 +141,7 @@ Content-Type: application/json
 Tokens की एक सीमित अवधि होती है:
 
 - **Default**: 24 घंटे (86400 seconds)
-- **Remember Me**: 7 दिन (604800 seconds)
+- **Remember Me**: डिफ़ॉल्ट रूप से 30 दिन (2592000 seconds), `remember_me_token_days` से बदला जा सकता है
 
 **Expiration संभालना:**
 
@@ -672,6 +672,7 @@ GET /api/v2/models/i/{key}             # Get model details (all users)
   "setup_required": true,
   "multiuser_enabled": true,
   "strict_password_checking": true,
+  "remember_me_days": 30,
   "admin_email": null,
   "has_single_user_work": true
 }
@@ -683,6 +684,7 @@ GET /api/v2/models/i/{key}             # Get model details (all users)
   "setup_required": false,
   "multiuser_enabled": true,
   "strict_password_checking": true,
+  "remember_me_days": 30,
   "admin_email": null,
   "has_single_user_work": false
 }

@@ -61,7 +61,7 @@ response.raise_for_status()
 models = response.json()
 ```
 
-Las claves de API usan el rol y los permisos de recursos actuales de la cuenta, también para leer modelos, generar, operar con la cola, acceder a tableros y realizar solicitudes autenticadas de medios. No pueden crear ni renovar sesiones JWT, establecer cookies de medios, autenticar conexiones Socket.IO ni llamar a endpoints que requieren sesión, como la gestión de cuentas y claves de API. Ni siquiera las claves de administrador pueden eludir estas restricciones. Las credenciales explícitas de clave de API se rechazan en el modo de un solo usuario. Los clientes JWT existentes siguen funcionando; los ejemplos de inicio, renovación y cierre de sesión que siguen se aplican solo a sesiones JWT.
+Las claves de API usan el rol y los permisos de recursos actuales de la cuenta, también para leer modelos, generar, operar con la cola, acceder a tableros y realizar solicitudes autenticadas de medios. No pueden crear ni renovar sesiones JWT, establecer cookies de medios, autenticar conexiones Socket.IO o MCP ni llamar a endpoints que requieren sesión, como la gestión de cuentas y claves de API. Ni siquiera las claves de administrador pueden eludir estas restricciones. Las credenciales explícitas de clave de API se rechazan en el modo de un solo usuario. Los clientes JWT existentes siguen funcionando; los ejemplos de inicio, renovación y cierre de sesión que siguen se aplican solo a sesiones JWT.
 
 Las claves tienen una caducidad fija (de 1 día al máximo configurado; 90 de forma predeterminada, configurable hasta 365), no una duración de sesión móvil. Una clave revocada, caducada, invalidada o no autorizada recibe `401` en las solicitudes autenticadas. Comprueba la configuración, el permiso y el estado de la clave; sustituye una clave inactiva desde una sesión iniciada, en vez de intentar iniciar sesión con ella. Una clave válida sin permisos suficientes sobre un recurso puede recibir `403`. Guarda las claves como contraseñas, usa HTTPS fuera de localhost y nunca las pongas en URL, registros ni código de cliente público.
 
@@ -141,7 +141,7 @@ Content-Type: application/json
 Los tokens tienen una vida útil limitada:
 
 - **Predeterminado**: 24 horas (86400 segundos)
-- **Remember Me**: 7 días (604800 segundos)
+- **Remember Me**: 30 días (2592000 segundos) por defecto, configurable con `remember_me_token_days`
 
 **Gestionar la caducidad:**
 
@@ -672,6 +672,7 @@ Se produce cuando:
   "setup_required": true,
   "multiuser_enabled": true,
   "strict_password_checking": true,
+  "remember_me_days": 30,
   "admin_email": null,
   "has_single_user_work": true
 }
@@ -683,6 +684,7 @@ Se produce cuando:
   "setup_required": false,
   "multiuser_enabled": true,
   "strict_password_checking": true,
+  "remember_me_days": 30,
   "admin_email": null,
   "has_single_user_work": false
 }

@@ -61,7 +61,7 @@ response.raise_for_status()
 models = response.json()
 ```
 
-API keys use the account's current role and resource permissions, including for model reads, generation, queue operations, boards and authenticated media requests. They cannot create or refresh JWT sessions, establish media cookies, authenticate Socket.IO connections, or call session-only endpoints such as account and API-key management. Even administrator keys cannot bypass these restrictions. Explicit API-key credentials are rejected in single-user mode. Existing JWT clients continue to work; the login, refresh and logout examples below apply to JWT sessions only.
+API keys use the account's current role and resource permissions, including for model reads, generation, queue operations, boards and authenticated media requests. They cannot create or refresh JWT sessions, establish media cookies, authenticate Socket.IO or MCP connections, or call session-only endpoints such as account and API-key management. Even administrator keys cannot bypass these restrictions. Explicit API-key credentials are rejected in single-user mode. Existing JWT clients continue to work; the login, refresh and logout examples below apply to JWT sessions only.
 
 Keys have a fixed expiry (1 day up to the configured maximum; default 90, configurable up to 365), not a sliding session lifetime. A revoked, expired, invalidated or otherwise unauthorized key receives `401` on authenticated requests. Check configuration, permission and key status; replace an inactive key through a signed-in session, rather than retrying login with the key. A valid key with insufficient resource privileges may receive `403`. Store keys like passwords, use HTTPS off localhost, and never put them in URLs, logs or client-side public code.
 
@@ -141,7 +141,7 @@ Content-Type: application/json
 Tokens have a limited lifetime:
 
 - **Default**: 24 hours (86400 seconds)
-- **Remember Me**: 7 days (604800 seconds)
+- **Remember Me**: 30 days (2592000 seconds) by default, configurable with `remember_me_token_days`
 
 **Handling Expiration:**
 
@@ -672,6 +672,7 @@ Occurs when:
   "setup_required": true,
   "multiuser_enabled": true,
   "strict_password_checking": true,
+  "remember_me_days": 30,
   "admin_email": null,
   "has_single_user_work": true
 }
@@ -683,6 +684,7 @@ Occurs when:
   "setup_required": false,
   "multiuser_enabled": true,
   "strict_password_checking": true,
+  "remember_me_days": 30,
   "admin_email": null,
   "has_single_user_work": false
 }
